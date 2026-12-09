@@ -218,6 +218,10 @@ int cm_conflicting_controller(char *name, size_t capacity) {
         if (proc_pidpath(pids[i], path, sizeof(path)) <= 0) continue;
         const char *base = strrchr(path, '/');
         base = base ? base + 1 : path;
+        /* Match active fan controllers only. Passive XPC helpers such as
+         * com.crystalidea.macsfancontrol.smcwrite launch idle at boot under
+         * RunAtLoad even when the app is closed and SMC remains automatic;
+         * foreign manual SMC state is still checked directly via F0Md. */
         if (!strcmp(base, "Macs Fan Control") || !strcmp(base, "Stats") ||
             !strcmp(base, "TG Pro") || !strcmp(base, "smcFanControl")) {
             if (name && capacity) snprintf(name, capacity, "%s", base);

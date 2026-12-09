@@ -1,10 +1,15 @@
+import Darwin
 import Foundation
 
 public enum Product {
     public static let name = "清凉风扇"
-    public static let version = "1.1.28"
+    public static let version = "1.1.29"
     /// Monotonic build number for update comparison. Never reused or decreased.
-    public static let build = 33
+    public static let build = 37
+    /// Monotonic hardware commissioning schema. Bump only when SMC write or
+    /// restore semantics change, so routine app updates do not re-spin fans.
+    public static let commissionSchema = 1
+    public static let authorizedUID: uid_t = 501
     public static let bundleID = "local.hx10.coolmac"
     public static let service = "local.hx10.coolmac.helper"
     public static let helperPath = "/Library/PrivilegedHelperTools/local.hx10.coolmac.helper"
@@ -15,8 +20,24 @@ public enum Product {
     /// the desktop user; the root install tool re-verifies the package after
     /// copying it into a root-private staging directory.
     public static let updateCacheDirectory = "Library/Application Support/CoolMac/Updates"
-    public static let updateCacheDirectoryAbsolute = "/Users/hx10/Library/Application Support/CoolMac/Updates"
+    public static var updateCacheDirectoryAbsolute: String {
+        authorizedHomeDirectory(uid: authorizedUID) + "/" + updateCacheDirectory
+    }
     public static let protocolVersion = 3
+
+    private static func authorizedHomeDirectory(uid: uid_t) -> String {
+        var entry = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buffer = [CChar](repeating: 0, count: 4096)
+        if getpwuid_r(uid, &entry, &buffer, buffer.count, &result) == 0,
+           result != nil, let dir = entry.pw_dir {
+            let path = String(cString: dir)
+            if path.hasPrefix("/Users/"), !path.contains(".."), path.count > "/Users/".count {
+                return path.hasSuffix("/") ? String(path.dropLast()) : path
+            }
+        }
+        return "/var/empty"
+    }
 }
 
 /// Fan speeds above this fraction of the rated maximum are never commanded by

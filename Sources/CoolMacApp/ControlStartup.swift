@@ -3,6 +3,7 @@ import CoolMacCore
 
 struct ControlStartup {
     private(set) var attempted = false
+    private(set) var faultRecoveryAttempted = false
     private var initialModeApplied = false
 
     mutating func shouldStart(status: ServiceStatus, now: Double = Date().timeIntervalSince1970) -> Bool {
@@ -11,6 +12,22 @@ struct ControlStartup {
               let snapshot = status.snapshot, snapshot.supported,
               abs(now - snapshot.sampledAt) <= 5 else { return false }
         attempted = true
+        return true
+    }
+
+    /// Silently re-verifies fan ramp and restore once at launch if a previous
+    /// session left a fault marker behind while the hardware is currently back
+    /// in automatic mode, avoiding a blocking startup alert on login.
+    mutating func shouldRecoverFaultAtStartup(
+        status: ServiceStatus,
+        now: Double = Date().timeIntervalSince1970
+    ) -> Bool {
+        guard !faultRecoveryAttempted, status.available, status.phase == .fault,
+              let snapshot = status.snapshot, snapshot.supported,
+              !snapshot.fans.isEmpty, snapshot.fans.allSatisfy({ !$0.manual }),
+              abs(now - snapshot.sampledAt) <= 5 else { return false }
+        faultRecoveryAttempted = true
+        cancel()
         return true
     }
 

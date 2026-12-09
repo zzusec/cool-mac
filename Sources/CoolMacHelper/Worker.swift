@@ -9,8 +9,9 @@ final class Worker {
     private var status = ServiceStatus(available: true, phase: .system, message: "系统自动控制")
     private var deadline: Double = 0
     private var boostUntil: Double = 0
+    private var commissionStartedAt: Double?
     private var commissionUntil: Double?
-    private var commissionTarget: Double = 0
+    private var commissionTargets: [Int: Double] = [:]
     private var expectedTargets: [Int: Double] = [:]
     private var targetChangedAt: Double = 0
     private var responseFailures = 0
@@ -48,7 +49,17 @@ final class Worker {
         let snapshot = try hardware.sample()
         status.snapshot = snapshot
         automaticConfirmed = snapshot.fans.allSatisfy { !$0.manual }
-        status.commissioned = (try? String(contentsOfFile: statePath("commissioned"), encoding: .utf8)) == fingerprint(snapshot)
+        let storedFingerprint = try? String(contentsOfFile: statePath("commissioned"), encoding: .utf8)
+        let currentFingerprint = fingerprint(snapshot)
+        status.commissioned = CommissioningFingerprint.matches(
+            stored: storedFingerprint,
+            model: snapshot.model,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            fans: snapshot.fans
+        )
+        if status.commissioned && storedFingerprint != currentFingerprint {
+            try? putState("commissioned", text: currentFingerprint)
+        }
         if startup == .faulted {
             status.phase = .fault
             status.message = StartupJournal.faultMessage(recorded: try? String(contentsOfFile: statePath("fault"), encoding: .utf8))
@@ -63,7 +74,11 @@ final class Worker {
     deinit { if lockFD >= 0 { close(lockFD) } }
 
     private func fingerprint(_ snapshot: HardwareSnapshot) -> String {
-        "\(Product.version)|\(snapshot.model)|\(ProcessInfo.processInfo.operatingSystemVersionString)|" + snapshot.fans.map { "\($0.id):\($0.minimumRPM):\($0.maximumRPM)" }.joined(separator: ",")
+        CommissioningFingerprint.current(
+            model: snapshot.model,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            fans: snapshot.fans
+        )
     }
 
     private func emit(restored: Bool = false, commissioned: Bool = false) throws {
@@ -102,7 +117,9 @@ final class Worker {
         }
         status.boostRemaining = nil
         status.commandedRPM = nil
+        commissionStartedAt = nil
         commissionUntil = nil
+        commissionTargets = [:]
     }
 
     private func arm(targets: [Int: Double]) throws {
@@ -123,7 +140,9 @@ final class Worker {
         if error is HardwareOwnershipLost { try removeState("armed") }
         let reason = error.localizedDescription
         deadline = 0
+        commissionStartedAt = nil
         commissionUntil = nil
+        commissionTargets = [:]
         status.selectedMode = .system
         do {
             try restore()
@@ -161,15 +180,16 @@ final class Worker {
             guard snapshot.fans.allSatisfy({ !$0.manual }) else { throw HardwareError("安全自检要求风扇先处于系统自动") }
             try hardware.restoreSystem()
             let targets = Dictionary(uniqueKeysWithValues: snapshot.fans.map { fan in
-                (fan.id, min(fan.maximumRPM, max(fan.minimumRPM + 600, fan.actualRPM, fan.targetRPM)))
+                (fan.id, CommissioningCheck.targetRPM(for: fan))
             })
             try arm(targets: targets)
             try hardware.setTargets(targets, ownedTargets: expectedTargets)
             try commitTargets(targets)
             targetChangedAt = now
             responseFailures = 0
-            commissionTarget = targets.values.max() ?? 0
-            commissionUntil = now + 6
+            commissionStartedAt = now
+            commissionTargets = targets
+            commissionUntil = now + CommissioningCheck.maximumDuration
             deadline = min(command.deadline, now + 10)
             status.phase = .cooling
             status.message = "正在安全自检：短时升速后验证恢复系统自动"
@@ -248,9 +268,10 @@ final class Worker {
             }
             if let conflict = try hardware.conflictingController() { throw HardwareError("检测到 \(conflict)，已停止自定义控制") }
         }
-        if let until = commissionUntil {
-            if now >= until {
-                guard let fan = snapshot.fans.first, fan.actualRPM >= max(900, commissionTarget - 700) else { throw HardwareError("自检时风扇实测 RPM 未响应目标") }
+        if commissionUntil != nil {
+            let elapsed = now - (commissionStartedAt ?? now)
+            switch CommissioningCheck.evaluate(fans: snapshot.fans, targets: commissionTargets, elapsed: elapsed) {
+            case .passed:
                 try restore()
                 try putState("commissioned", text: fingerprint(snapshot))
                 try removeState("fault")
@@ -259,7 +280,11 @@ final class Worker {
                 status.message = "安全自检通过：升速与恢复系统自动已验证"
                 status.snapshot = try hardware.sample()
                 try emit(restored: true, commissioned: true)
-            } else { try emit() }
+            case .waiting:
+                try emit()
+            case .failed(let reason):
+                throw HardwareError(reason)
+            }
             return
         }
         guard status.selectedMode != .system else {
@@ -318,17 +343,22 @@ final class Worker {
         var running = true
         while running {
             var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN | POLLHUP), revents: 0)
-            let result = poll(&descriptor, 1, 200)
+            let result = poll(&descriptor, 1, 150)
             guard result >= 0 || errno == EINTR else { throw HardwareError("监督通道读取失败") }
             if result > 0 {
                 var bytes = [UInt8](repeating: 0, count: 4096)
                 let count = read(STDIN_FILENO, &bytes, bytes.count)
                 if count <= 0 {
-                    if hasState("armed") || status.selectedMode != .system {
-                        try putState("fault", text: "监督进程失联，已停止接管；需要重新安全自检")
+                    // Supervisor EOF happens on normal daemon stop/reboot as well as
+                    // daemon death. Handing the fan back and verifying automatic mode
+                    // is the complete recovery; only an actual restore failure latches
+                    // a persistent hardware fault.
+                    do {
+                        try restore()
+                        try emit(restored: true)
+                    } catch {
+                        try fail(error)
                     }
-                    try restore()
-                    try emit(restored: true)
                     break
                 }
                 for line in try input.append(Data(bytes.prefix(count))) {
@@ -337,7 +367,8 @@ final class Worker {
                     if !running { break }
                 }
             }
-            if running && ContinuousClock.now - lastTick >= 1 {
+            let tickInterval = commissionUntil != nil ? 0.25 : 1.0
+            if running && ContinuousClock.now - lastTick >= tickInterval {
                 do { try tick() }
                 catch { try fail(error) }
             }

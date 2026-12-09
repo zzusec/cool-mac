@@ -145,3 +145,39 @@ private func expectAutomaticStart(_ expected: Bool, using commissioning: inout C
     expectAutomaticStart(false, using: &restarted, status: status)
     #expect(status.phase == .fault)
 }
+
+@Test func startupSilentlyRecoversLatchedFaultOnceWhenFanIsAlreadyAutomatic() {
+    var startup = ControlStartup()
+    var status = commissioningStatus()
+    status.phase = .fault
+    let first = startup.shouldRecoverFaultAtStartup(status: status, now: 100)
+    #expect(first)
+    // Never loops infinitely if that recovery check itself fails.
+    let second = startup.shouldRecoverFaultAtStartup(status: status, now: 101)
+    #expect(!second)
+}
+
+@Test func startupFaultRecoveryRefusesForeignManualOrUnsupportedOrStaleHardware() {
+    var manualStatus = commissioningStatus()
+    manualStatus.phase = .fault
+    manualStatus.snapshot = HardwareSnapshot(
+        sampledAt: 100, model: "test",
+        temperatures: [TemperatureReading(key: "test", name: "test", celsius: 50, group: "cpu")],
+        fans: [FanReading(id: 0, actualRPM: 2000, minimumRPM: 1200, maximumRPM: 7200, targetRPM: 2000, manual: true)],
+        thermalPressure: 0, supported: true, issues: [])
+    var s1 = ControlStartup()
+    let r1 = s1.shouldRecoverFaultAtStartup(status: manualStatus, now: 100)
+    #expect(!r1)
+
+    var unsupported = commissioningStatus(supported: false)
+    unsupported.phase = .fault
+    var s2 = ControlStartup()
+    let r2 = s2.shouldRecoverFaultAtStartup(status: unsupported, now: 100)
+    #expect(!r2)
+
+    var stale = commissioningStatus(sampledAt: 80)
+    stale.phase = .fault
+    var s3 = ControlStartup()
+    let r3 = s3.shouldRecoverFaultAtStartup(status: stale, now: 100)
+    #expect(!r3)
+}

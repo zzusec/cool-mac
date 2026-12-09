@@ -8,7 +8,7 @@ fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [[ "$EUID" -ne 0 ]] || fail '构建脚本禁止以 root 运行；请以普通用户构建，安装另走 macOS Installer。'
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
-[[ "$ROOT" == '/Users/hx10/cool-mac' ]] || fail '项目路径不是固定的 /Users/hx10/cool-mac，拒绝删除或打包。'
+[[ "${HOME:-}" == /Users/* && "$ROOT" == "$HOME/cool-mac" ]] || fail '项目路径不是当前桌面用户主目录下的 ~/cool-mac，拒绝删除或打包。'
 DIST="$ROOT/dist"
 STAGING="$DIST/.staging"
 APP_NAME='清凉风扇.app'

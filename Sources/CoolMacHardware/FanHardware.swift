@@ -75,11 +75,15 @@ public final class FanHardware {
         try Readback.confirmStable(target: 0) { try smc.number("F0Md") }
     }
 
-    public func conflictingController() throws -> String? {
+    public static func conflictingController() throws -> String? {
         var name = [CChar](repeating: 0, count: 128)
         let result = cm_conflicting_controller(&name, name.count)
         guard result >= 0 else { throw HardwareError("无法核实其他风扇控制程序，暂不接管") }
         return result == 1 ? decodedCString(name) : nil
+    }
+
+    public func conflictingController() throws -> String? {
+        try Self.conflictingController()
     }
 
     public func setTargets(_ targets: [Int: Double], ownedTargets: [Int: Double]) throws {

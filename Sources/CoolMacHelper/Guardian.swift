@@ -17,6 +17,7 @@ private func handleClientJSON(_ json: UnsafePointer<CChar>?, _ uid: UInt32, _ pi
 // All mutable state is confined to queue; C callbacks enter through handle().
 final class Guardian: @unchecked Sendable {
     private let queue = DispatchQueue(label: "local.hx10.coolmac.guardian")
+    var signalQueue: DispatchQueue { queue }
     private var status = ServiceStatus(available: true, phase: .monitoring, message: "后台已启动，正在只读自检")
     private var worker: Process?
     private var input: Pipe?
@@ -435,17 +436,20 @@ final class Guardian: @unchecked Sendable {
         _ = chmod(log, 0o644)
     }
 
-    func shutdown() {
-        queue.async {
-            self.shutdownRequested = true
-            self.requestedMode = .system
-            self.leaseUntil = 0
-            self.send(WorkerCommand(operation: .shutdown))
-            self.queue.asyncAfter(deadline: .now() + 4) {
-                if let worker = self.worker, worker.isRunning { kill(worker.processIdentifier, SIGKILL) }
-                exit(hasState("armed") ? 1 : 0)
-            }
+    func shutdownFromSignalQueue() {
+        guard !shutdownRequested else { return }
+        shutdownRequested = true
+        requestedMode = .system
+        leaseUntil = 0
+        send(WorkerCommand(operation: .shutdown))
+        queue.asyncAfter(deadline: .now() + 4) {
+            if let worker = self.worker, worker.isRunning { kill(worker.processIdentifier, SIGKILL) }
+            exit(hasState("armed") ? 1 : 0)
         }
+    }
+
+    func shutdown() {
+        queue.async { self.shutdownFromSignalQueue() }
     }
 }
 

@@ -1,6 +1,6 @@
 # 清凉风扇
 
-当前版本 **1.1.25（构建 30）**；可在「设置」查看版本，在「检查更新…」窗口查看版本与构建号。
+当前版本 **1.1.29（构建 37）**；可在「设置」查看版本，在「检查更新…」窗口查看版本与构建号。
 
 本仓库公开应用源码、测试和构建脚本；安装包与签名更新清单通过 [Releases](https://github.com/zzusec/cool-mac/releases) 分发。构建产物、本机诊断记录及签名私钥不入库。
 
@@ -10,9 +10,9 @@ Apple Silicon（arm64）、macOS 14+ 的原生右上角菜单栏工具，不占 
 
 在 [Releases](https://github.com/zzusec/cool-mac/releases) 下载最新 DMG，双击其中的「安装清凉风扇.pkg」，一次装好应用与后台。安装前先退出应用，安装完成后打开 `/Applications/清凉风扇.app`。DMG 不再提供拖拽安装入口；界面也不会在后台暂时断连时重新安装组件。
 
-安装器只安装应用与后台，不直接接管风扇；打开 GUI 前后台仅监测。安装后以桌面用户打开应用。应用首次正常轮询后，若后台正常、硬件受支持且读数新鲜、尚未自检且无锁定故障，应用会自动进行一次约 6 秒的安全验证，短时升速并确认能交还系统。验证成功后默认启用「凉爽自动」，无需手动点击安全自检；已选择「系统自动」的偏好继续保留，不会被改成「凉爽自动」。
+安装器只安装应用与后台，不直接接管风扇；打开 GUI 前后台仅监测。安装后以桌面用户打开应用，菜单栏常驻、开机登录启动不弹模态打扰框。首次启动（或系统版本更新后）会自动进行一次约 2–6 秒的快速安全验证（转速响应达标即提前完成并确认交还系统），日常应用小版本升级直接复用硬件环境指纹无需重检。验证成功后默认启用「凉爽自动」，已选择「系统自动」的偏好继续保留。
 
-检测到其他风扇工具或硬件被其他控制器接管时，应用会明确报错并拒绝争用，不会自动退出其他应用。异常时交还系统并显示故障，不反复自动重试；「设置 → 安全自检…」仍作为手动恢复入口，可在自行退出冲突工具或排除故障后使用。
+清凉风扇独占风扇管理：检测到其他风扇控制主程序正在运行、外部手动控制、失联或控制故障时，立即停止续约并将本程序持有的风扇交还系统自动，同时在菜单内禁用手动档位并提示原因（不主动弹模态框抢焦点，不会终止其他软件或覆盖外部手动控制）；冲突消除后自动恢复，历史故障在风扇处于系统自动时启动会自动静默重验一次。低温时由凉爽策略交还系统自动，仍属于本软件正常管理。
 
 本机已完成真实自检和多个强退/暂停恢复检查；机器实测记录仅保存在本地，不作为通用硬件兼容保证。强力散热最多 2 分钟；可自行启用「登录时启动」。授权固定为本机 UID 501 和本次最终签名的 GUI/CLI。
 
@@ -33,12 +33,12 @@ Apple Silicon 没有「系统目标 + 偏移」接口，本程序只能接管风
 发布新版本（本机执行，私钥只存在登录钥匙串，不进入仓库）：
 
 ```sh
-Scripts/release.sh --version 1.1.25 --build 30 --notes <文件>
+Scripts/release.sh --version 1.1.29 --build 37 --notes <文件>
 ```
 
 脚本会用本机的 Apple Development 证书重新签名发布工具，使钥匙串把它认作同一个程序；否则 ad-hoc 签名让工具的身份等于内容哈希，每次重建都会再弹一次授权。第一次读取私钥时点「始终允许」即可长期生效。若本机没有可用证书，可用 `COOLMAC_SIGNING_IDENTITY` 指定，或接受每次重建都弹窗。
 
-更新工具固定读取 `/Users/hx10/Library/Application Support/CoolMac/Updates`（本机专用路径），该目录属于桌面用户，因此工具必须重新验签与校验副本后才能安装。
+更新工具按授权桌面用户（UID 501）主目录解析固定缓存路径 `~/Library/Application Support/CoolMac/Updates`，该目录属于桌面用户，因此工具必须重新验签与校验副本后才能安装。
 
 异常时点「系统自动」，确认真实恢复后再继续；GUI 失联或后台故障会撤销许可并尝试复位，不把恢复失败显示成成功。驱动或整机失效时不能保证即时复位，必要时重启 Mac 并检查实际转速。只读诊断无需管理员权限：
 
@@ -61,24 +61,24 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools Scripts/test-core.sh
 DEVELOPER_DIR=/Library/Developer/CommandLineTools swift build -c release --arch arm64 --jobs 2
 ```
 
-纯测试不安装后台、不启动 GUI、不写风扇。当前 210 项测试通过；构建成功不代表其他硬件已经验证。
+纯测试不安装后台、不启动 GUI、不写风扇。纯测试覆盖控制策略、启动门禁、后台交接、更新及安装流程；构建成功不代表其他硬件已经验证。
 
-当前安装及发布流程仍为原始发布机设计：打包路径固定为 `/Users/hx10/cool-mac`，更新缓存路径及授权 UID 也有本机约束。克隆到其他目录可运行纯测试和 SwiftPM 构建，但不能据此直接运行本机专用打包、安装或发布流程；这些约束尚未通用化。仓库包含更新验签公钥，不包含发布私钥。
+当前安装及发布流程仍为原始发布机设计：打包路径固定为桌面用户主目录下的 `~/cool-mac`，更新缓存路径及授权 UID（501）也有本机约束。克隆到其他目录可运行纯测试和 SwiftPM 构建，但不能据此直接运行本机专用打包、安装或发布流程；这些约束尚未通用化。仓库包含更新验签公钥，不包含发布私钥。
 
 ## 本机构建
 
-以下脚本仅生成产物，禁止以 root/sudo 执行；安装与启动是独立步骤。固定项目路径为 `/Users/hx10/cool-mac`，构建使用本机 CLT Swift 6、arm64 release、`--jobs 2`。
+以下脚本仅生成产物，禁止以 root/sudo 执行；安装与启动是独立步骤。固定项目路径为 `~/cool-mac`，构建使用本机 CLT Swift 6、arm64 release、`--jobs 2`。
 
 ```sh
-/Users/hx10/cool-mac/Scripts/build-app.sh
-/Users/hx10/cool-mac/Scripts/package-dmg.sh --skip-build
+~/cool-mac/Scripts/build-app.sh
+~/cool-mac/Scripts/package-dmg.sh --skip-build
 # 或一次完成构建和打包：
-/Users/hx10/cool-mac/Scripts/package-dmg.sh
+~/cool-mac/Scripts/package-dmg.sh
 ```
 
 脚本按 helper/CLI → app 顺序签名，严格验证签名及 runtime（无额外 entitlements），签后运行只读 diagnose，再从最终签名自动生成 CDHash manifest。pkg 的 Bom 会校验 root:wheel、不可用户写、helper 755、plist/manifest 644；DMG 会校验并只读挂载检查内容，然后卸载。只清理经过固定路径检查的本项目 dist/staging 产物，不修改系统目录 ACL。
 
-后台固定位置为 `/Library/PrivilegedHelperTools/local.hx10.coolmac.helper`、`/Library/Application Support/CoolMac/identity.plist`、`/Library/LaunchDaemons/local.hx10.coolmac.helper.plist`。升级 preinstall 先验证既有 root-owned 文件和父目录再调用固定 `--prepare-upgrade`；postinstall 只执行新安装的可信 helper `--install-service`，不以 root 启动 GUI。首次没有 helper 可正常安装；恢复或权限检查失败会阻止后续步骤。DMG 候选包生成成功不等于安装、真实控制和故障恢复验收完成。
+后台固定位置为 `/Library/PrivilegedHelperTools/local.hx10.coolmac.helper`、`/Library/Application Support/CoolMac/identity.plist`、`/Library/LaunchDaemons/local.hx10.coolmac.helper.plist`。升级 preinstall 先验证既有 root-owned 文件和父目录再调用固定 `--prepare-upgrade`；postinstall 只执行新安装的可信 helper `--install-service`，不以 root 启动 GUI。首次没有 helper 可正常安装；有本程序所有权日志时必须先验证恢复，失败即停止。旧进程完全停止且没有所有权或待恢复标记时，允许保留外部风扇状态并替换文件，新应用仍须通过启动检查。权限检查失败会阻止安装。DMG 候选包生成成功不等于安装、真实控制和故障恢复验收完成。
 
 ## 许可
 

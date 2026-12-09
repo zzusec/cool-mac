@@ -55,9 +55,10 @@ if [[ -e "$HELPER" || -L "$HELPER" ]]; then
     if "$HELPER" --prepare-upgrade; then
         printf '既有后台已停止，自动恢复已由已安装 helper 确认；继续升级。\n'
     else
-        # A broken old recovery implementation cannot be the only way to install
-        # its repair. Replace it only after the old service and all workers stop,
-        # preserving a protected ownership journal for the new recovery code.
+        # Replacement requires every old writer to stop. If we own a pending
+        # override, the new recovery code must finish it before service startup.
+        # An unowned manual mode must instead be left untouched: it cannot be
+        # restored by this app, but must not prevent replacing stopped files.
         if /bin/launchctl print system/local.hx10.coolmac.helper >/dev/null 2>&1; then fail '旧服务仍在运行，禁止替换恢复组件。'; fi
         if /usr/bin/pgrep -f '^/Library/PrivilegedHelperTools/local.hx10.coolmac.helper( |$)' >/dev/null; then
             fail '旧控制进程仍在运行，禁止替换恢复组件。'
@@ -65,11 +66,20 @@ if [[ -e "$HELPER" || -L "$HELPER" ]]; then
             [[ "$?" -eq 1 ]] || fail '无法确认旧控制进程已停止。'
         fi
         assert_dir '/var/db/CoolMac'
-        assert_file '/var/db/CoolMac/armed' 600
-        [[ ! -L '/var/db/CoolMac/recovery-upgrade' ]] || fail '恢复升级标记不安全。'
-        printf '%s' 'Recover the preserved owned override before starting service.' > '/var/db/CoolMac/recovery-upgrade'
-        /bin/chmod 600 '/var/db/CoolMac/recovery-upgrade'
-        printf '旧恢复实现未确认成功；已停止旧进程，保留所有权日志，新组件必须先完成恢复，才允许启动服务。\n'
+        if [[ -e '/var/db/CoolMac/armed' || -L '/var/db/CoolMac/armed' ]]; then
+            assert_file '/var/db/CoolMac/armed' 600
+            if [[ -e '/var/db/CoolMac/recovery-upgrade' || -L '/var/db/CoolMac/recovery-upgrade' ]]; then
+                assert_file '/var/db/CoolMac/recovery-upgrade' 600
+            else
+                printf '%s' 'Recover the preserved owned override before starting service.' > '/var/db/CoolMac/recovery-upgrade'
+                /bin/chmod 600 '/var/db/CoolMac/recovery-upgrade'
+            fi
+            printf '旧恢复实现未确认成功；已停止旧进程，保留所有权日志，新组件必须先完成恢复，才允许启动服务。\n'
+        else
+            [[ ! -e '/var/db/CoolMac/recovery-upgrade' && ! -L '/var/db/CoolMac/recovery-upgrade' ]] \
+                || fail '恢复升级标记缺少对应所有权日志，拒绝继续。'
+            printf '旧后台和写入进程已完全停止，且没有本程序的所有权日志；保留当前风扇状态，仅替换文件。新应用仍须通过独占检查和安全自检才能接管。\n'
+        fi
     fi
 else
     printf '首次安装，没有既有 helper；继续安装。\n'

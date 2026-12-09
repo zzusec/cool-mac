@@ -13,23 +13,31 @@ struct HelperMain {
             try verifyInstalledHelper()
             try createStateDirectory()
             switch CommandLine.arguments.dropFirst().first {
-            case "--worker": try Worker(recoveryOnly: false).run()
-            case "--recover-worker": try Worker(recoveryOnly: true).run()
+            case "--worker":
+                // Shutdown is coordinated over the supervisor pipe so a system-wide
+                // SIGTERM during reboot never races Guardian into recording a crash fault.
+                signal(SIGTERM, SIG_IGN)
+                signal(SIGINT, SIG_IGN)
+                try Worker(recoveryOnly: false).run()
+            case "--recover-worker":
+                signal(SIGTERM, SIG_IGN)
+                signal(SIGINT, SIG_IGN)
+                try Worker(recoveryOnly: true).run()
             case "--install-service": try installService()
             case "--prepare-upgrade": try stopAndRestore()
             case "--uninstall": try uninstall()
             case "--uninstall-after-app-removal": try uninstall(onlyIfAppMissing: true)
             case "--daemon":
-                let guardian = Guardian()
-                try guardian.start()
                 signal(SIGTERM, SIG_IGN)
                 signal(SIGINT, SIG_IGN)
-                let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-                let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-                term.setEventHandler { guardian.shutdown() }
-                interrupt.setEventHandler { guardian.shutdown() }
+                let guardian = Guardian()
+                let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: guardian.signalQueue)
+                let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: guardian.signalQueue)
+                term.setEventHandler { guardian.shutdownFromSignalQueue() }
+                interrupt.setEventHandler { guardian.shutdownFromSignalQueue() }
                 term.resume()
                 interrupt.resume()
+                try guardian.start()
                 withExtendedLifetime((guardian, term, interrupt)) { RunLoop.main.run() }
             default: throw HardwareError("不支持的后台组件操作")
             }
