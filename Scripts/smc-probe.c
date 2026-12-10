@@ -4,7 +4,7 @@
 
 static void show(uint32_t connection, const char *key) {
     CMValue value;
-    char error[256];
+    char error[256] = {0};
     if (cm_smc_read(connection, key, &value, error, sizeof(error))) {
         fprintf(stderr, "%s: %s\n", key, error);
         return;
@@ -15,8 +15,8 @@ static void show(uint32_t connection, const char *key) {
 }
 
 int main(int argc, char **argv) {
-    uint32_t connection;
-    char error[256];
+    uint32_t connection = 0;
+    char error[256] = {0};
     if (cm_smc_open(&connection, error, sizeof(error))) { fprintf(stderr, "%s\n", error); return 1; }
     const char *keys[] = {"FNum", "F0Md", "F0md", "Ftst", "F0Mn", "F0Mx", "F0Ac", "F0Tg"};
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) show(connection, keys[i]);

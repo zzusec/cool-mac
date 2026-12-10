@@ -18,6 +18,13 @@ final class EnhancementPanelController: NSWindowController {
         get { Int(slider.doubleValue.rounded()) }
         set { slider.doubleValue = Double(min(max(newValue, 0), Enhancement.steps.count - 1)) }
     }
+    private var lastCommittedEnhancement: Int?
+    private var debounceTask: Task<Void, Never>?
+    private var cachedBaseline: Double?
+    private var cachedCommanded: Double?
+    private var cachedCeiling: Double?
+    private var currentMode: CoolingMode = .system
+    private var blockedReason: String?
 
     init() {
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: Self.size),
@@ -26,6 +33,7 @@ final class EnhancementPanelController: NSWindowController {
                             defer: false)
         panel.title = "增强转速"
         panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
         panel.level = .floating
         super.init(window: panel)
 
@@ -73,8 +81,25 @@ final class EnhancementPanelController: NSWindowController {
 
     required init?(coder: NSCoder) { nil }
 
-    func present(enhancement: Int, baseline: Double?, commanded: Double?, ceiling: Double?, relativeTo button: NSStatusBarButton?) {
+    func present(
+        enhancement: Int,
+        mode: CoolingMode = .system,
+        baseline: Double?,
+        commanded: Double?,
+        ceiling: Double?,
+        blocked: Bool = false,
+        blockedReason: String? = nil,
+        relativeTo button: NSStatusBarButton?
+    ) {
+        debounceTask?.cancel()
+        lastCommittedEnhancement = enhancement
         selectedIndex = Enhancement.steps.firstIndex(of: enhancement) ?? 0
+        self.blocked = blocked
+        self.blockedReason = blockedReason
+        self.currentMode = mode
+        self.cachedBaseline = baseline
+        self.cachedCommanded = commanded
+        self.cachedCeiling = ceiling
         render(enhancement: enhancement, baseline: baseline, commanded: commanded, ceiling: ceiling)
         if let window, let button, let screen = button.window?.screen {
             let anchor = button.window!.convertToScreen(button.convert(button.bounds, to: nil))
@@ -85,21 +110,39 @@ final class EnhancementPanelController: NSWindowController {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func refresh(baseline: Double?, commanded: Double?, ceiling: Double?, blocked: Bool = false) {
+    func refresh(
+        mode: CoolingMode = .system,
+        baseline: Double?,
+        commanded: Double?,
+        ceiling: Double?,
+        blocked: Bool = false,
+        blockedReason: String? = nil
+    ) {
         self.blocked = blocked
+        self.blockedReason = blockedReason
+        self.currentMode = mode
+        self.cachedBaseline = baseline
+        self.cachedCommanded = commanded
+        self.cachedCeiling = ceiling
         render(enhancement: Enhancement.steps[selectedIndex], baseline: baseline, commanded: commanded, ceiling: ceiling)
     }
 
     private var blocked = false
 
     private func render(enhancement: Int, baseline: Double?, commanded: Double?, ceiling: Double?) {
-        stepLabel.stringValue = enhancement == 0 ? "关闭增强（系统自动）" : "＋\(enhancement)%"
+        slider.isEnabled = !blocked
+        stepLabel.stringValue = enhancement == 0 ? "关闭增强" : "＋\(enhancement)%"
         if blocked {
-            // The step cannot be applied until the fan passes the safety check;
-            // say so here instead of leaving the slider looking inert.
-            detailLabel.stringValue = "风扇处于故障锁定，先完成「安全自检」才能接管。"
+            detailLabel.stringValue = blockedReason ?? "当前状态暂不可调整增强转速，风扇由系统自动控制。"
         } else if enhancement == 0 {
-            detailLabel.stringValue = "风扇完全交由系统自动控制。"
+            switch currentMode {
+            case .cool:
+                detailLabel.stringValue = "未叠加额外偏移；按凉爽自动温控曲线管理风扇。"
+            case .boost:
+                detailLabel.stringValue = "强力散热固定使用 80% 上限转速。"
+            case .system:
+                detailLabel.stringValue = "风扇完全交由系统自动控制。"
+            }
         } else if let baseline, baseline.isFinite, baseline > 0 {
             let requested = baseline * (1 + Double(enhancement) / 100)
             let capped = ceiling.map { min(requested, $0) } ?? requested
@@ -117,8 +160,18 @@ final class EnhancementPanelController: NSWindowController {
     }
 
     @objc private func sliderChanged() {
+        guard !blocked else { return }
         let enhancement = Enhancement.steps[selectedIndex]
-        render(enhancement: enhancement, baseline: nil, commanded: nil, ceiling: nil)
-        onChange?(enhancement)
+        render(enhancement: enhancement, baseline: cachedBaseline, commanded: cachedCommanded, ceiling: cachedCeiling)
+        guard enhancement != lastCommittedEnhancement else { return }
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard let self, !Task.isCancelled, !self.blocked else { return }
+            let target = Enhancement.steps[self.selectedIndex]
+            guard target != self.lastCommittedEnhancement else { return }
+            self.lastCommittedEnhancement = target
+            self.onChange?(target)
+        }
     }
 }

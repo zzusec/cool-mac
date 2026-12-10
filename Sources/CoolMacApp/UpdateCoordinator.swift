@@ -21,18 +21,58 @@ final class UpdateCoordinator {
     private(set) var requiresInstallConfirmation = false
     var onChange: ((State) -> Void)?
 
+    private nonisolated(unsafe) static let traceFormatter = ISO8601DateFormatter()
+    private static let maxTraceBytes = 256 * 1024
+
     /// Appends one line to a user-readable trace so a failed update can be
     /// explained without root and without guessing.
     private func trace(_ line: String) {
         let path = downloadDirectory.appendingPathComponent("update-trace.log").path
-        let stamp = ISO8601DateFormatter().string(from: Date())
+        let stamp = Self.traceFormatter.string(from: Date())
         let text = "\(stamp) \(line)\n"
+        if let existing = try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int,
+           existing > Self.maxTraceBytes,
+           let content = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+            let tail = Data(content.suffix(Self.maxTraceBytes / 2)) + Data(text.utf8)
+            try? tail.write(to: URL(fileURLWithPath: path), options: .atomic)
+            return
+        }
         if let handle = FileHandle(forWritingAtPath: path) {
             handle.seekToEndOfFile()
             handle.write(Data(text.utf8))
             try? handle.close()
         } else {
             try? text.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// Removes obsolete downloaded `.pkg` / `.json` / `.partial` artifacts so
+    /// automatic updates do not leak disk space over time.
+    func pruneStaleArtifacts(keepingPackage: URL? = nil, keepingUUID: UUID? = nil) {
+        let directory = downloadDirectory
+        let keepName = keepingPackage?.lastPathComponent
+        let keepPrefix = keepingUUID?.uuidString.lowercased()
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: []
+        ) else { return }
+        var logs: [(url: URL, date: Date)] = []
+        for item in items {
+            let name = item.lastPathComponent
+            if name == "update-trace.log" || name == keepName { continue }
+            if let keepPrefix, name.hasPrefix(keepPrefix) { continue }
+            if name.hasSuffix(".pkg") || name.hasSuffix(".json") || name.hasSuffix(".partial") {
+                try? FileManager.default.removeItem(at: item)
+            } else if name.hasSuffix(".log") {
+                let date = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                logs.append((item, date))
+            }
+        }
+        if logs.count > 5 {
+            for old in logs.sorted(by: { $0.date > $1.date }).dropFirst(5) {
+                try? FileManager.default.removeItem(at: old.url)
+            }
         }
     }
     /// Delivers a verified update and whether it came from the automatic check.
@@ -107,6 +147,7 @@ final class UpdateCoordinator {
                     let percent = min(100, Int((Double(received) / Double(expected)) * 100))
                     Task { @MainActor [weak self] in self?.presentDownloading(percent) }
                 })
+                self.pruneStaleArtifacts(keepingPackage: result?.packageURL)
                 self.verified = result
                 if let result {
                     self.present(.ready(result.manifest))
@@ -117,7 +158,14 @@ final class UpdateCoordinator {
             } catch is CancellationError {
                 self.present(.idle)
             } catch {
-                self.present(.failed(error.localizedDescription))
+                // Do not pollute the status menu with "更新未完成…" for 6 hours when a
+                // silent boot-time background check runs before Wi-Fi connects; retry later.
+                if automatic, !self.presentsWindow, Self.isTransientNetworkError(error) {
+                    self.lastCheck = Date().addingTimeInterval(-(Self.interval - 600))
+                    self.present(.idle)
+                } else {
+                    self.present(.failed(error.localizedDescription))
+                }
             }
             // Release the check before its callback can start the install.
             self.task = nil
@@ -162,11 +210,15 @@ final class UpdateCoordinator {
             try await prepare()
             // A preference changed while restoring must still stop automatic installation.
             guard !automatic || automaticEnabled else { present(.ready(manifest)); return }
-            let manager = FileManager.default
+            let sourceURL = verified.packageURL
+            let envelopeBytes = verified.envelope
             let destination = downloadDirectory.appendingPathComponent("\(identifier.uuidString.lowercased()).pkg")
             let envelope = downloadDirectory.appendingPathComponent("\(identifier.uuidString.lowercased()).json")
-            try manager.copyItem(at: verified.packageURL, to: destination)
-            try verified.envelope.write(to: envelope, options: .atomic)
+            self.pruneStaleArtifacts(keepingPackage: sourceURL, keepingUUID: identifier)
+            try await Task.detached(priority: .utility) {
+                try FileManager.default.copyItem(at: sourceURL, to: destination)
+                try envelopeBytes.write(to: envelope, options: .atomic)
+            }.value
             trace("staged \(identifier) for \(manifest.version) build \(manifest.build)；开始调用安装")
             requiresInstallConfirmation = true
             try await apply(identifier)
@@ -175,6 +227,7 @@ final class UpdateCoordinator {
             else { completed = await waitForInstalledVersion(manifest, identifier: identifier) }
             if completed {
                 requiresInstallConfirmation = false
+                pruneStaleArtifacts(keepingUUID: identifier)
                 present(.installed(manifest.version))
             }
             else { present(.failed("安装未完成：未确认完整安装结果。后台输出：\(Self.installerOutput(identifier))")) }
@@ -204,6 +257,18 @@ final class UpdateCoordinator {
         return text.split(separator: "\n").contains {
             $0 == "安装完成：/Applications/\(Product.name).app 已更新到 \(manifest.version)（build \(manifest.build)）"
         }
+    }
+
+    private static func isTransientNetworkError(_ error: Error) -> Bool {
+        if let updateError = error as? UpdateError {
+            switch updateError {
+            case .downloadFailed, .downloadTimedOut, .downloadCancelled:
+                return true
+            default:
+                return false
+            }
+        }
+        return error is URLError
     }
 
     private func waitForInstalledVersion(_ manifest: UpdateManifest, identifier: UUID, timeout: Double = 300) async -> Bool {

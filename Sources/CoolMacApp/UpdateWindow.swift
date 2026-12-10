@@ -29,6 +29,7 @@ final class UpdateWindowController: NSWindowController, NSWindowDelegate {
                              defer: false)
         window.title = "软件更新"
         window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
         super.init(window: window)
         window.delegate = self
         guard let content = window.contentView else { return }
@@ -115,7 +116,7 @@ final class UpdateWindowController: NSWindowController, NSWindowDelegate {
             automaticCheckbox.isEnabled = false
         case .installed(let version):
             statusLabel.stringValue = "已安装 \(version)"
-            detailLabel.stringValue = "即将自动重启\(Product.name)。重启后请重新运行安全自检。"
+            detailLabel.stringValue = "即将自动重启\(Product.name)，无需重复安全自检。"
         case .failed(let message):
             statusLabel.stringValue = "更新未完成"
             detailLabel.stringValue = message

@@ -98,7 +98,7 @@ struct HelperMain {
     static func controlProcessesStopped() throws -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        process.arguments = ["-f", "^/Library/PrivilegedHelperTools/local[.]hx10[.]coolmac[.]helper (--daemon|--worker|--recover-worker)$"]
+        process.arguments = ["-u", "0", "-f", "^/Library/PrivilegedHelperTools/local[.]hx10[.]coolmac[.]helper (--daemon|--worker|--recover-worker)$"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
@@ -135,8 +135,22 @@ struct HelperMain {
                 },
                 removeState: {
                     guard !hasState("armed") else { throw HardwareError("恢复日志仍存在，拒绝清理状态") }
-                    for name in ["commissioned", "fault", "writer.lock"] { try removeState(name) }
-                    guard rmdir(Product.stateDirectory) == 0 else { throw HardwareError("恢复目录不为空，未删除未知文件") }
+                    for name in ["commissioned", "fault", "writer.lock", "recovery-upgrade", "install.lock"] {
+                        try removeState(name)
+                    }
+                    if let entries = try? FileManager.default.contentsOfDirectory(atPath: Product.stateDirectory) {
+                        for entry in entries where entry.hasPrefix("staging-") {
+                            let target = statePath(entry)
+                            var info = stat()
+                            if lstat(target, &info) == 0, info.st_uid == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) {
+                                try? FileManager.default.removeItem(atPath: target)
+                            }
+                        }
+                    }
+                    if rmdir(Product.stateDirectory) != 0 && errno != ENOENT {
+                        throw HardwareError("恢复目录不为空，未删除未知文件")
+                    }
+                    _ = rmdir("/Library/Application Support/CoolMac")
                 }
             )
             if removed { print("后台已卸载，风扇已确认恢复系统自动") }

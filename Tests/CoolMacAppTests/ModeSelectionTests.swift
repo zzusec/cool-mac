@@ -113,3 +113,32 @@ private enum ModeSamplingFailure: Error { case disconnected }
     #expect(ModeSelection.systemRestored(status(fans: [automatic], sampledAt: 100), sampledAfter: 99, now: 100))
     #expect(ModeSelection.systemRestored(status(fans: [automatic], sampledAt: 100, phase: .fault), sampledAfter: 99, now: 100))
 }
+
+@MainActor @Test func systemSelectionSucceedsWhenFaultLatchedAfterAutomaticRestore() async throws {
+    let now = Date().timeIntervalSince1970
+    let faultedButAutomatic = ServiceStatus(
+        available: true,
+        commissioned: false,
+        selectedMode: .system,
+        phase: .fault,
+        message: "上次控制发生故障；已恢复系统自动",
+        snapshot: HardwareSnapshot(
+            sampledAt: now,
+            model: "Mac14,7",
+            temperatures: [],
+            fans: [FanReading(id: 0, actualRPM: 1200, minimumRPM: 1200, maximumRPM: 7200, targetRPM: 1200, manual: false)],
+            thermalPressure: 0,
+            supported: true,
+            issues: []
+        )
+    )
+    let confirmed = try await ModeSelection.confirm(
+        .system,
+        initial: faultedButAutomatic,
+        sampledAfter: now - 1,
+        sample: { faultedButAutomatic },
+        pause: {}
+    )
+    #expect(confirmed.selectedMode == .system)
+    #expect(confirmed.phase == .fault)
+}

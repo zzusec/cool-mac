@@ -6,16 +6,13 @@ import CoolMacClient
 import CoolMacUpdates
 import CIPC
 
-private actor ControllerMonitor {
-    func conflict() throws -> String? { try FanHardware.conflictingController() }
-}
-
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let conflictingControllerNames = ["Macs Fan Control", "Stats", "TG Pro", "smcFanControl"]
+
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private let client = ServiceClient()
-    private let monitor = ControllerMonitor()
     private let session = UUID().uuidString
     private var selectionID = UUID()
     private var status = ServiceStatus()
@@ -25,14 +22,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var controlling = false
     private var selecting = false
     private var sleeping = false
+    private var screensSleeping = false
     private var commissioning = false
     private var commissioningMode: CoolingMode = .cool
     private var expectedMode: CoolingMode = .cool
     private var controlStartup = ControlStartup()
     private var sessionGate = ControlSessionGate()
     private var leaseRequested = false
+    private var cachedConflict: String?
     private var activeConflict: String?
     private var pausedReason: String?
+    private var pausedForExternalOrOffline = false
     private var quitting = false
     private var uiError: String?
     private var controlError: String?
@@ -42,9 +42,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let updateWindow = UpdateWindowController()
     private var updating = false
     private var runningCDHash = ""
+    private var lastReplacementCheckAt: Double = 0
+    private var loginItemEnabled = false
+    private var lastButtonTitle: String?
+    private var lastAccessibilityLabel: String?
+    private var lastToolTip: String?
     private var modeItems: [CoolingMode: NSMenuItem] = [:]
     private let summaryView = CompactSummaryView()
     private let noticeItem = NSMenuItem()
+    private let enhancementItem = NSMenuItem()
     private let commissionItem = NSMenuItem()
     private let loginItem = NSMenuItem()
     private let updateItem = NSMenuItem()
@@ -64,14 +70,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.isVisible = true
     }
 
+    static func detectConflictingApp(_ apps: [NSRunningApplication] = NSWorkspace.shared.runningApplications) -> String? {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        for app in apps where !app.isTerminated && app.processIdentifier != myPID {
+            if let executablePath = app.executableURL?.path, executablePath.contains(".app/Contents/MacOS/") {
+                let executableName = (executablePath as NSString).lastPathComponent
+                if let match = conflictingControllerNames.first(where: { $0 == executableName }) {
+                    return match
+                }
+            }
+            if let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent,
+               let match = conflictingControllerNames.first(where: { $0 == bundleName }) {
+                return match
+            }
+        }
+        return nil
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let layoutCheckOnly = CommandLine.arguments.contains("--check-menu-layout")
         // Capture before Installer can replace the bundle on disk.
         runningCDHash = bundleCDHash
-        if !UserDefaults.standard.bool(forKey: "loginItemInitialized") {
-            UserDefaults.standard.set(true, forKey: "loginItemInitialized")
-            if SMAppService.mainApp.status == .notRegistered {
-                try? SMAppService.mainApp.register()
+        if !layoutCheckOnly {
+            if !UserDefaults.standard.bool(forKey: "loginItemInitialized") {
+                UserDefaults.standard.set(true, forKey: "loginItemInitialized")
+                if SMAppService.mainApp.status == .notRegistered {
+                    try? SMAppService.mainApp.register()
+                }
             }
+            loginItemEnabled = SMAppService.mainApp.status == .enabled
+            cachedConflict = Self.detectConflictingApp()
         }
         enhancement = UserDefaults.standard.object(forKey: "enhancement") as? Int ?? 0
         expectedMode = preferredMode
@@ -88,7 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             self.refresh()
         }
-        updateWindow.onCheck = { [weak self] in self?.updateCoordinator.check(autoInstall: true) }
+        updateWindow.onCheck = { [weak self] in self?.updateCoordinator.check(autoInstall: false) }
         updateWindow.onToggleAutomatic = { [weak self] enabled in
             self?.updateCoordinator.automaticEnabled = enabled
             self?.refresh()
@@ -104,33 +132,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         buildMenu()
         refresh()
-        if CommandLine.arguments.contains("--check-menu-layout") {
+        if layoutCheckOnly {
             checkMenuLayout()
             return
         }
         startPolling(interval: 0.25)
         Task { await poll() }
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(screensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(screensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(runningApplicationsChanged), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        center.addObserver(self, selector: #selector(runningApplicationsChanged), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         if CommandLine.arguments.contains("--show-menu") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.item.button?.performClick(nil) }
         }
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu === self.menu {
+            loginItemEnabled = SMAppService.mainApp.status == .enabled
+            loginItem.state = loginItemEnabled ? .on : .off
+        }
+    }
+
     private func startPolling(interval: TimeInterval = 1.0) {
-        guard timer == nil || pollingInterval != interval else { return }
+        guard timer?.isValid != true || pollingInterval != interval else { return }
         timer?.invalidate()
+        timer = nil
         pollingInterval = interval
-        timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+        let nextTimer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in await self?.poll() }
         }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
+        nextTimer.tolerance = min(0.5, interval * 0.2)
+        // Include .modalPanel so NSAlert sheets/dialogs never starve lease renewal.
+        RunLoop.main.add(nextTimer, forMode: .common)
+        RunLoop.main.add(nextTimer, forMode: .modalPanel)
+        timer = nextTimer
     }
 
     private func adjustPollingRate() {
-        guard !quitting else { return }
+        guard !quitting, !sleeping else { return }
         let fast = commissioning || selecting || (!sessionGate.hasStarted && !sessionGate.isStopped)
-        startPolling(interval: fast ? 0.25 : 1.0)
+        if fast {
+            startPolling(interval: 0.25)
+        } else if screensSleeping && !controlling && !leaseRequested {
+            startPolling(interval: 2.0)
+        } else {
+            startPolling(interval: 1.0)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -169,8 +220,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.minimumWidth = CompactSummaryView.width
         let settingsItem = add("设置")
         settingsItem.submenu = settings
-        let enhancementItem = add("增强转速…", action: #selector(showEnhancement), to: settings)
+        enhancementItem.title = "增强转速…"
+        enhancementItem.action = #selector(showEnhancement)
+        enhancementItem.target = self
         enhancementItem.toolTip = "在系统当前转速上增加"
+        settings.addItem(enhancementItem)
         loginItem.title = "登录时启动"
         loginItem.action = #selector(toggleLogin)
         loginItem.target = self
@@ -196,22 +250,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = add("退出", action: #selector(quit), key: "q")
     }
 
+    private func currentEnhancementBlockState(blockedByConflict: Bool, paused: Bool) -> (blocked: Bool, reason: String?) {
+        let supported = status.snapshot?.supported
+        if blockedByConflict {
+            return (true, "检测到其他风扇控制软件冲突，暂不可调整。")
+        }
+        if updating {
+            return (true, "正在安装更新，风扇已交还系统自动控制。")
+        }
+        if !status.available {
+            return (true, "后台服务未连接，风扇由系统自动控制。")
+        }
+        if supported == false {
+            return (true, "当前硬件不支持风扇手动控制。")
+        }
+        if status.phase == .fault {
+            return (true, "风扇处于故障锁定，请先完成「安全自检…」。")
+        }
+        if commissioning {
+            return (true, "正在执行安全自检，请稍候…")
+        }
+        if paused {
+            return (true, uiError ?? pausedReason ?? "当前状态暂不可调整增强转速。")
+        }
+        return (false, nil)
+    }
+
     private func refresh() {
         if !quitting && !item.isVisible { item.isVisible = true }
         let snapshot = status.snapshot
         let fresh = snapshot.map { abs(Date().timeIntervalSince1970 - $0.sampledAt) <= 5 } ?? false
         let hottest = fresh ? snapshot?.hottest : nil
-        item.button?.title = hottest.map { String(format: " %.0f°", $0) } ?? " —"
-        item.button?.setAccessibilityLabel(hottest.map { String(format: "清凉风扇，芯片最高温度 %.0f 摄氏度", $0) } ?? "清凉风扇，温度暂无有效读数")
+        let buttonTitle = hottest.map { String(format: " %.0f°", $0) } ?? " —"
+        if lastButtonTitle != buttonTitle {
+            lastButtonTitle = buttonTitle
+            item.button?.title = buttonTitle
+        }
+        let accessibilityLabel = hottest.map { String(format: "清凉风扇，芯片最高温度 %.0f 摄氏度", $0) } ?? "清凉风扇，温度暂无有效读数"
+        if lastAccessibilityLabel != accessibilityLabel {
+            lastAccessibilityLabel = accessibilityLabel
+            item.button?.setAccessibilityLabel(accessibilityLabel)
+        }
         let fanRPM = fresh ? snapshot?.fans.map(\.actualRPM).max() : nil
         summaryView.update(temperature: hottest, rpm: fanRPM, enhancement: enhancement)
-        let ceiling = snapshot?.fans.map { $0.maximumRPM * Enhancement.maximumManualFraction }.max()
         let blockedByConflict = activeConflict != nil
         let paused = sessionGate.isStopped || pausedReason != nil
-        enhancementPanel.refresh(baseline: status.baselineRPM, commanded: status.commandedRPM, ceiling: ceiling, blocked: status.phase == .fault || blockedByConflict || paused)
-        if status.enhancement != enhancement {
-            enhancement = status.enhancement
-            UserDefaults.standard.set(enhancement, forKey: "enhancement")
+        if enhancementPanel.window?.isVisible == true {
+            let ceiling = snapshot?.fans.map { $0.maximumRPM * Enhancement.maximumManualFraction }.max()
+            let blockState = currentEnhancementBlockState(blockedByConflict: blockedByConflict, paused: paused)
+            enhancementPanel.refresh(
+                mode: status.selectedMode,
+                baseline: status.baselineRPM,
+                commanded: status.commandedRPM,
+                ceiling: ceiling,
+                blocked: blockState.blocked,
+                blockedReason: blockState.reason
+            )
         }
         let needsAttention = blockedByConflict || paused || uiError != nil || status.phase == .fault || status.phase == .unavailable || (status.available && !status.commissioned)
         let hasUpdate = updateCoordinator.needsAttention
@@ -239,12 +333,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             entry.isEnabled = !updating && status.available && !commissioning && !blockedByConflict &&
                 (mode == .system || (!paused && status.commissioned && status.phase != .fault && fresh))
         }
+        enhancementItem.isEnabled = !updating && status.available && !commissioning && !blockedByConflict && snapshot?.supported != false
         commissionItem.isEnabled = !updating && status.available && fresh && snapshot?.supported == true && !commissioning && !controlling && !blockedByConflict
         commissionItem.title = commissioning ? "正在自检…" : "安全自检…"
         automaticUpdateItem.state = updateCoordinator.automaticEnabled ? .on : .off
         automaticUpdateItem.isEnabled = !updating
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        item.button?.toolTip = status.selectedMode.title
+        updateItem.isEnabled = !updating
+        loginItem.state = loginItemEnabled ? .on : .off
+        let toolTip = status.selectedMode.title
+        if lastToolTip != toolTip {
+            lastToolTip = toolTip
+            item.button?.toolTip = toolTip
+        }
     }
 
     private func checkMenuLayout() {
@@ -316,25 +416,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refresh()
         }
         do {
-            // Check before every control request, including a saved system mode.
-            // The worker repeats the check at the privileged write boundary.
-            let conflict = try await monitor.conflict()
-            guard !quitting, !sleeping else { return }
+            // Event-driven conflict cache kept warm via NSWorkspace notifications;
+            // the privileged worker enforces the full process scan at the write boundary.
+            let conflict = cachedConflict
             activeConflict = conflict
             if let reason = sessionGate.checkConflict(conflict) {
+                if conflict != nil { pausedForExternalOrOffline = true }
                 await pauseForControlIssue(reason)
                 return
             }
-            let response = try await client.request(ServiceRequest(operation: .status, session: session))
-            guard !quitting, !sleeping else { return }
-            guard response.ok else { throw HardwareError(response.error ?? response.status.message) }
-            status = response.status
+
+            // Combine status fetch + lease renewal into a single IPC round-trip
+            // whenever we actively hold a control or commissioning lease.
+            var renewRejection: String?
+            if (controlling || commissioning) && leaseRequested {
+                do {
+                    let renew = try await client.request(ServiceRequest(operation: .renew, session: session, enhancement: enhancement))
+                    guard !quitting, !sleeping else { return }
+                    status = renew.status
+                } catch let ServiceClientError.rejected(detail, latestStatus) {
+                    guard !quitting, !sleeping else { return }
+                    status = latestStatus
+                    renewRejection = detail
+                }
+            } else {
+                let response = try await client.request(ServiceRequest(operation: .status, session: session))
+                guard !quitting, !sleeping else { return }
+                status = response.status
+            }
             guard !updating else { return }
-            // Resume automatically once a prior conflict or transient disconnect clears
-            // and the fan is back in healthy automatic control without a latched fault.
-            if sessionGate.isStopped, conflict == nil, status.available,
+
+            if status.available && status.phase == .unavailable {
+                pausedForExternalOrOffline = true
+            }
+
+            // Resume automatically once a prior external conflict or transient backend
+            // outage clears and the fan is back in healthy automatic control.
+            if sessionGate.isStopped, pausedForExternalOrOffline, conflict == nil, status.available,
                status.phase == .system, status.snapshot?.supported == true,
                status.snapshot?.fans.allSatisfy({ !$0.manual }) == true {
+                pausedForExternalOrOffline = false
                 pausedReason = nil
                 uiError = nil
                 controlError = nil
@@ -347,6 +468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // never interrupt boot/login with a modal prompt.
             if !sessionGate.hasStarted, !commissioning,
                controlStartup.shouldRecoverFaultAtStartup(status: status) {
+                pausedForExternalOrOffline = false
                 pausedReason = nil
                 uiError = nil
                 controlError = nil
@@ -363,32 +485,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             if commissioning && status.commissioned {
+                // Guardian intentionally clears the commissioning lease on completion,
+                // so any concurrent `.renew` rejection here is expected.
+                renewRejection = nil
                 commissioning = false
                 controlling = false
+                leaseRequested = false
                 controlStartup.didCompleteCommissioning()
                 await choose(commissioningMode)
             } else if status.phase == .fault {
+                renewRejection = nil
                 commissioning = false
                 controlling = false
+                leaseRequested = false
             } else if controlling && status.selectedMode == .system && status.phase != .restoring {
+                renewRejection = nil
                 controlling = false
+                leaseRequested = false
                 // Boost has deliberately ended. Revoke its remaining guardian
                 // lease instead of waiting for another timed restore later.
                 if expectedMode == .boost { await choose(.system, persist: false) }
             }
-            if !commissioning && !controlling && uiError == nil && controlStartup.shouldStart(status: status) {
+            if let renewRejection {
+                controlling = false
+                commissioning = false
+                leaseRequested = false
+                uiError = renewRejection
+                controlError = renewRejection
+            } else if !commissioning && !controlling && uiError == nil && controlStartup.shouldStart(status: status) {
                 await beginCommissioning(mode: preferredMode)
-            }
-            if controlling || commissioning {
-                let renew = try await client.request(ServiceRequest(operation: .renew, session: session, enhancement: enhancement))
-                if !renew.ok {
-                    controlling = false
-                    commissioning = false
-                    uiError = renew.error
-                    controlError = renew.error
+            } else if !commissioning && !controlling {
+                if let mode = controlStartup.modeToApply(status: status, preferredMode: preferredMode) {
+                    await choose(mode)
                 }
-            } else {
-                if let mode = controlStartup.modeToApply(status: status, preferredMode: preferredMode) { await choose(mode) }
             }
             guard !quitting, !sleeping else { return }
             switch sessionGate.evaluate(status: status, conflict: nil, controlling: controlling,
@@ -396,6 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                         transitioning: selecting, failure: controlError) {
             case .running:
                 pausedReason = nil
+                pausedForExternalOrOffline = false
                 updateCoordinator.checkIfDue()
             case .preparing: break
             case .stop(let reason): await pauseForControlIssue(reason)
@@ -405,36 +535,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // new manifest only authorizes the new build, so this process stays
             // refused forever; relaunching is the only way back. Only a real
             // replacement counts — a daemon restart must not restart the app.
-            if !updating && !updateCoordinator.requiresInstallConfirmation && replacedOnDisk { relaunch() ; return }
+            if !updating && !updateCoordinator.requiresInstallConfirmation && shouldRelaunchForReplacedBundle() {
+                relaunch()
+                return
+            }
             guard !updating, !quitting, !sleeping else { return }
+            if case let ServiceClientError.rejected(detail, latestStatus) = error {
+                status = latestStatus
+                uiError = detail
+                controlError = detail
+                await pauseForControlIssue(detail)
+                return
+            }
+            let unauthorized = (error as? ServiceClientError)?.isUnauthorized == true
             let message = error.localizedDescription
             status.available = false
             status.phase = .unavailable
             status.message = "后台未连接：\(message)"
+            pausedForExternalOrOffline = !unauthorized
             // During early login/wake, launchd may still be starting the daemon.
-            // Keep retrying silently within the gate window unless unauthorized or uninstalled.
+            // Keep retrying silently within the 20s gate window unless unauthorized or uninstalled.
             let missingInstall = AppInstallation.shouldOfferInstaller(backgroundAvailable: false)
-            if !sessionGate.hasStarted, !sessionGate.isStopped, !missingInstall, !message.hasPrefix("unauthorized:") {
-                if case .stop(let reason) = sessionGate.evaluate(
-                    status: status, conflict: nil, controlling: false,
-                    commissioning: false, preferredMode: expectedMode,
-                    transitioning: true, failure: nil) {
-                    if !status.available {
-                        // Ignore immediate !status.available stop until the startup window expires;
-                        // check deadline via a synthetic available placeholder.
-                        var probe = status
-                        probe.available = true
-                        probe.phase = .monitoring
-                        if case .stop = sessionGate.evaluate(
-                            status: probe, conflict: nil, controlling: false,
-                            commissioning: false, preferredMode: expectedMode,
-                            transitioning: true, failure: nil) {
-                            await pauseForControlIssue(reason)
-                        } else {
-                            // Clear the latched stop from the unavailable check so the next tick retries.
-                            sessionGate.recoverAfterPause()
-                        }
-                    }
+            if !sessionGate.hasStarted, !sessionGate.isStopped, !missingInstall, !unauthorized {
+                if sessionGate.hasDeadlineExpired() {
+                    let reason = "启动前的风扇安全自检或控制模式未在规定时间内获得确认。"
+                    _ = sessionGate.evaluate(
+                        status: status, conflict: nil, controlling: false,
+                        commissioning: false, preferredMode: expectedMode,
+                        transitioning: false, failure: reason)
+                    await pauseForControlIssue(reason)
                 }
                 return
             }
@@ -468,15 +597,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// True when the bundle on disk is no longer the build this process runs.
-    /// Authorization is by cdhash, so a reinstall makes the running copy a
-    /// stranger to the daemon: every request is refused until it restarts.
+    private func shouldRelaunchForReplacedBundle() -> Bool {
+        let now = AwakeClock.now
+        guard now - lastReplacementCheckAt >= 3.0 else { return false }
+        lastReplacementCheckAt = now
+        return replacedOnDisk
+    }
+
+    /// True when the bundle on disk is no longer the build this process runs
+    /// and a valid helper manifest remains installed (never relaunch mid-uninstall).
     private var replacedOnDisk: Bool {
+        guard FileManager.default.fileExists(atPath: Product.manifestPath) else { return false }
         if AppInstallation.wasReplaced(at: Bundle.main.bundleURL) { return true }
-        let path = Bundle.main.bundleURL.path
-        guard !runningCDHash.isEmpty else { return false }
+        guard !runningCDHash.isEmpty,
+              let executablePath = Bundle.main.executableURL?.path else { return false }
         var buffer = [CChar](repeating: 0, count: Int(CM_CODE_HASH_CAPACITY))
-        guard cm_code_hash(path, &buffer, buffer.count) == 0 else { return false }
+        guard cm_code_hash(executablePath, &buffer, buffer.count) == 0 else { return false }
         let onDisk = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         return !onDisk.isEmpty && onDisk != runningCDHash
     }
@@ -491,35 +627,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Replaces this process with the build now on disk, keeping the fan handed
     /// back first so a restart never leaves the previous build controlling it.
     ///
-    /// The relaunch must happen *after* this process is gone. `open -a` while
-    /// this copy is still running is a no-op ("already running"), and the exit
-    /// that follows then leaves no instance at all. A detached helper waits for
-    /// our PID to disappear and only then launches the new build.
-    private func relaunch() {
+    /// Positional arguments (`$1` = PID, `$2` = app path) avoid any shell
+    /// quoting hazards, and the wait loop is bounded to 10 seconds.
+    private func relaunch(installedToApplications: Bool = false) {
         guard !quitting else { return }
         quitting = true
         timer?.invalidate()
+        timer = nil
         Task {
             _ = try? await client.request(ServiceRequest(operation: .restore, session: session))
-            let path = Bundle.main.bundleURL.path
-            let pid = ProcessInfo.processInfo.processIdentifier
-            let script = "while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done; /usr/bin/open \(shellQuoted(path))"
+            let installedPath = "/Applications/\(Product.name).app"
+            let targetPath = (installedToApplications && FileManager.default.fileExists(atPath: installedPath))
+                ? installedPath
+                : Bundle.main.bundleURL.path
+            let pid = String(ProcessInfo.processInfo.processIdentifier)
+            let script = """
+            i=0
+            while kill -0 "$1" 2>/dev/null && [ "$i" -lt 50 ]; do
+                sleep 0.2
+                i=$((i + 1))
+            done
+            if ! kill -0 "$1" 2>/dev/null; then
+                exec /usr/bin/open "$2"
+            fi
+            """
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", script]
-            // Detach so the waiting shell outlives this process.
+            process.arguments = ["-c", script, "coolmac-relaunch", pid, targetPath]
             try? process.run()
             NSApp.terminate(nil)
         }
     }
 
-    private func shellQuoted(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
     private func choose(_ mode: CoolingMode, persist: Bool = true) async {
         guard !updating, !quitting else { return }
-        if mode == .system { controlStartup.cancel() }
+        if mode != .system {
+            guard activeConflict == nil, !commissioning else { return }
+        } else {
+            controlStartup.cancel()
+        }
         let selection = UUID()
         selectionID = selection
         selecting = true
@@ -532,7 +678,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 : ServiceRequest(operation: .select, session: session, mode: mode, enhancement: enhancement)
             let response = try await client.request(request)
             guard !updating, !quitting, selectionID == selection else { return }
-            guard response.ok else { throw HardwareError(response.error ?? response.status.message) }
             accepted = true
             if mode != .system { leaseRequested = true }
             let confirmed = try await ModeSelection.confirm(mode, initial: response.status, sampledAfter: requestedAt, sample: {
@@ -549,6 +694,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if persist && mode != .boost { UserDefaults.standard.set(mode.rawValue, forKey: "preferredMode") }
         } catch {
             guard !updating, !quitting, selectionID == selection else { return }
+            if case let ServiceClientError.rejected(_, latestStatus) = error {
+                status = latestStatus
+            }
             let reason = error.localizedDescription
             controlling = false
             uiError = reason
@@ -557,6 +705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let restored = try await client.request(ServiceRequest(operation: .restore, session: session))
                     guard !updating, !quitting, selectionID == selection else { return }
                     status = restored.status
+                    leaseRequested = false
                 } catch {
                     guard !updating, !quitting, selectionID == selection else { return }
                     uiError = "\(reason)；恢复请求未确认：\(error.localizedDescription)"
@@ -568,11 +717,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func applyEnhancement(_ step: Int) async {
-        guard !updating else { return }
+        guard !updating, !quitting else { return }
         guard Enhancement.isValid(step) else { uiError = "增强档位无效"; refresh(); return }
         enhancement = step
         UserDefaults.standard.set(step, forKey: "enhancement")
-        guard status.available else { refresh(); return }
+        guard status.available, activeConflict == nil, !commissioning else { refresh(); return }
         // A latched fault blocks every takeover; the safety check must pass again
         // first. Keep the chosen step for when it does.
         guard status.phase != .fault else {
@@ -588,18 +737,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func noticeClicked() {
+        let paused = sessionGate.isStopped || pausedReason != nil
         if !status.available && AppInstallation.shouldOfferInstaller(backgroundAvailable: false) {
             presentInstaller()
         } else if activeConflict != nil {
             showHelp()
         } else if status.phase == .fault {
-            // A fault latches until the fan is verified again; offer that check
-            // when the user explicitly clicks the menu notice.
             commission()
-        } else if status.available, !status.commissioned, uiError == nil {
-            commission()
-        } else if updateCoordinator.needsAttention, uiError == nil {
+        } else if status.phase == .unavailable || status.phase == .restoring {
+            showHelp()
+        } else if updateCoordinator.needsAttention {
             showUpdate()
+        } else if commissioning {
+            return
+        } else if paused || uiError != nil || status.snapshot?.supported == false {
+            showHelp()
+        } else if status.available && !status.commissioned {
+            commission()
         } else {
             showHelp()
         }
@@ -608,7 +762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showUpdate() {
         updateCoordinator.presentsWindow = true
         updateWindow.present(state: updateCoordinator.state, automatic: updateCoordinator.automaticEnabled, relativeTo: item.button)
-        if case .idle = updateCoordinator.state { updateCoordinator.check(autoInstall: true) }
+        if case .idle = updateCoordinator.state { updateCoordinator.check(autoInstall: false) }
     }
 
     /// Hold the control lock across restore, staging, installation and confirmation.
@@ -621,26 +775,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task {
             defer { updating = false; refresh() }
             await updateCoordinator.install(manifest, automatic: automatic, prepare: {
+                let requestedAt = Date().timeIntervalSince1970
                 let restored = try await self.client.request(ServiceRequest(operation: .restore, session: self.session))
-                guard restored.ok else { throw HardwareError(restored.error ?? restored.status.message) }
+                self.leaseRequested = false
+                if ModeSelection.systemRestored(restored.status, sampledAfter: requestedAt) {
+                    self.status = restored.status
+                    return
+                }
                 for _ in 0..<8 {
                     try await Task.sleep(for: .milliseconds(600))
                     let response = try await self.client.request(ServiceRequest(operation: .status, session: self.session))
-                    if response.ok, response.status.phase == .system,
-                       response.status.snapshot?.fans.allSatisfy({ !$0.manual }) == true {
+                    if ModeSelection.systemRestored(response.status, sampledAfter: requestedAt) {
                         self.status = response.status
                         return
                     }
                 }
                 throw HardwareError("系统自动模式尚未确认，已中止安装")
             }, apply: { identifier in
-                let response = try await self.client.request(ServiceRequest(
+                _ = try await self.client.request(ServiceRequest(
                     operation: .installUpdate, session: self.session,
                     updateID: identifier.uuidString.lowercased()))
-                guard response.ok else { throw HardwareError(response.error ?? response.status.message) }
             })
             if case .installed = updateCoordinator.state {
-                relaunch()
+                relaunch(installedToApplications: true)
             } else if !replacedOnDisk {
                 // A cancelled or failed update has already released control.
                 // Reconfirm the saved mode before returning to normal polling.
@@ -661,12 +818,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showEnhancement() {
         let ceiling = status.snapshot?.fans.map { $0.maximumRPM * Enhancement.maximumManualFraction }.max()
-        enhancementPanel.present(enhancement: enhancement, baseline: status.baselineRPM, commanded: status.commandedRPM, ceiling: ceiling, relativeTo: item.button)
+        let blockedByConflict = activeConflict != nil
+        let paused = sessionGate.isStopped || pausedReason != nil
+        let blockState = currentEnhancementBlockState(blockedByConflict: blockedByConflict, paused: paused)
+        enhancementPanel.present(
+            enhancement: enhancement,
+            mode: status.selectedMode,
+            baseline: status.baselineRPM,
+            commanded: status.commandedRPM,
+            ceiling: ceiling,
+            blocked: blockState.blocked,
+            blockedReason: blockState.reason,
+            relativeTo: item.button
+        )
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let mode = CoolingMode(rawValue: raw) else { return }
         if mode == .system && activeConflict == nil && status.phase != .fault {
+            pausedForExternalOrOffline = false
             pausedReason = nil
             uiError = nil
             controlError = nil
@@ -677,6 +847,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func commission() {
         guard confirmCommissioning() else { return }
+        pausedForExternalOrOffline = false
         pausedReason = nil
         uiError = nil
         controlError = nil
@@ -700,7 +871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func beginCommissioning(mode: CoolingMode = .cool) async {
-        guard !updating, !quitting, !commissioning else { return }
+        guard !updating, !quitting, !commissioning, activeConflict == nil else { return }
         controlStartup.cancel()
         commissioning = true
         commissioningMode = mode
@@ -711,37 +882,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let response = try await client.request(ServiceRequest(operation: .commission, session: session))
             guard !updating, !quitting, !sleeping, selectionID == selection else { return }
-            guard response.ok else { throw HardwareError(response.error ?? response.status.message) }
             leaseRequested = true
             status = response.status
         } catch {
             guard !sleeping, selectionID == selection else { return }
-            commissioning = false; uiError = error.localizedDescription; controlError = uiError
+            if case let ServiceClientError.rejected(_, latestStatus) = error {
+                status = latestStatus
+            }
+            commissioning = false
+            uiError = error.localizedDescription
+            controlError = uiError
         }
         refresh()
-    }
-
-    @objc private func restore() {
-        controlling = false
-        commissioning = false
-        UserDefaults.standard.set(CoolingMode.system.rawValue, forKey: "preferredMode")
-        Task {
-            do {
-                let response = try await client.request(ServiceRequest(operation: .restore, session: session))
-                guard response.ok else { throw HardwareError(response.error ?? response.status.message) }
-                status = response.status
-                uiError = nil
-            } catch { uiError = "恢复请求未确认：\(error.localizedDescription)" }
-            refresh()
-        }
     }
 
     @objc private func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
             else { try SMAppService.mainApp.register() }
-            uiError = SMAppService.mainApp.status == .requiresApproval ? "请在系统设置 → 通用 → 登录项中允许清凉风扇" : nil
-        } catch { uiError = "登录启动设置失败：\(error.localizedDescription)" }
+            let currentStatus = SMAppService.mainApp.status
+            loginItemEnabled = currentStatus == .enabled
+            uiError = currentStatus == .requiresApproval ? "请在系统设置 → 通用 → 登录项中允许清凉风扇" : nil
+        } catch {
+            loginItemEnabled = SMAppService.mainApp.status == .enabled
+            uiError = "登录启动设置失败：\(error.localizedDescription)"
+        }
         refresh()
     }
 
@@ -773,20 +938,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
+    @objc private func runningApplicationsChanged() {
+        let detected = Self.detectConflictingApp()
+        guard detected != cachedConflict else { return }
+        cachedConflict = detected
+        Task { await poll() }
+    }
+
+    @objc private func screensDidSleep() {
+        screensSleeping = true
+        adjustPollingRate()
+    }
+
+    @objc private func screensDidWake() {
+        screensSleeping = false
+        adjustPollingRate()
+    }
+
     @objc private func willSleep() {
         sleeping = true
         selectionID = UUID()
         selecting = false
         controlling = false
         commissioning = false
+        leaseRequested = false
         Task { _ = try? await client.request(ServiceRequest(operation: .restore, session: session)) }
     }
+
     @objc private func didWake() {
         sleeping = false
+        screensSleeping = false
         controlling = false
         expectedMode = preferredMode
+        pausedForExternalOrOffline = false
         pausedReason = nil
+        uiError = nil
         controlError = nil
+        cachedConflict = Self.detectConflictingApp()
         if sessionGate.isStopped {
             sessionGate.recoverAfterPause()
         } else {
@@ -800,16 +988,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quit() {
         guard !quitting else { return }
         quitting = true
+        let wasControlling = controlling
+        let wasCommissioning = commissioning
+        let heldLease = leaseRequested
         timer?.invalidate()
+        timer = nil
         controlling = false
+        commissioning = false
+        let needsRestoreConfirmation = status.available && (heldLease || wasControlling || wasCommissioning || status.selectedMode != .system)
         Task {
-            if status.available {
+            if needsRestoreConfirmation {
                 do {
-                    _ = try await client.request(ServiceRequest(operation: .restore, session: session))
+                    let requestedAt = Date().timeIntervalSince1970
+                    let restored = try await client.request(ServiceRequest(operation: .restore, session: session))
+                    leaseRequested = false
+                    if ModeSelection.systemRestored(restored.status, sampledAfter: requestedAt) {
+                        NSApp.terminate(nil)
+                        return
+                    }
                     for _ in 0..<5 {
-                        try await Task.sleep(for: .milliseconds(500))
+                        try await Task.sleep(for: .milliseconds(400))
                         let response = try await client.request(ServiceRequest(operation: .status, session: session))
-                        if response.status.phase == .system, response.status.snapshot?.fans.allSatisfy({ !$0.manual }) == true { NSApp.terminate(nil); return }
+                        if ModeSelection.systemRestored(response.status, sampledAfter: requestedAt) {
+                            NSApp.terminate(nil)
+                            return
+                        }
                     }
                     throw HardwareError("硬件自动模式尚未确认")
                 } catch {
@@ -820,7 +1023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     alert.addButton(withTitle: "仍然退出")
                     if alert.runModal() == .alertSecondButtonReturn { NSApp.terminate(nil); return }
                     quitting = false
-                    startPolling()
+                    adjustPollingRate()
                     return
                 }
             }

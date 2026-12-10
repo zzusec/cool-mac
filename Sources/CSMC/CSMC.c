@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stddef.h>
 #include <libproc.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <IOKit/IOMessage.h>
 
@@ -60,19 +61,70 @@ int cm_smc_open(uint32_t *connection, char *error, size_t capacity) {
     return (int)kr;
 }
 
-void cm_smc_close(uint32_t connection) { if (connection) IOServiceClose(connection); }
+typedef struct {
+    uint32_t connection;
+    uint32_t key;
+    SMCInfo info;
+    int valid;
+} CMMetaEntry;
+
+#define CM_META_CACHE_SIZE 64u
+static pthread_mutex_t cm_meta_lock = PTHREAD_MUTEX_INITIALIZER;
+static CMMetaEntry cm_meta_cache[CM_META_CACHE_SIZE];
+static unsigned cm_meta_cursor = 0;
+
+void cm_smc_close(uint32_t connection) {
+    if (!connection) return;
+    pthread_mutex_lock(&cm_meta_lock);
+    for (unsigned i = 0; i < CM_META_CACHE_SIZE; ++i) {
+        if (cm_meta_cache[i].valid && cm_meta_cache[i].connection == connection) {
+            cm_meta_cache[i].valid = 0;
+        }
+    }
+    pthread_mutex_unlock(&cm_meta_lock);
+    IOServiceClose(connection);
+}
 
 static int metadata(uint32_t connection, const char *key, SMCMessage *out, char *error, size_t capacity) {
+    if (error && capacity) error[0] = '\0';
+    uint32_t fourcc = cm_fourcc(key);
+    if (!fourcc) {
+        if (error && capacity) snprintf(error, capacity, "Invalid 4-character SMC key");
+        return -1;
+    }
+    pthread_mutex_lock(&cm_meta_lock);
+    for (unsigned i = 0; i < CM_META_CACHE_SIZE; ++i) {
+        if (cm_meta_cache[i].valid && cm_meta_cache[i].connection == connection && cm_meta_cache[i].key == fourcc) {
+            memset(out, 0, sizeof(*out));
+            out->key = fourcc;
+            out->info = cm_meta_cache[i].info;
+            pthread_mutex_unlock(&cm_meta_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&cm_meta_lock);
+
     SMCMessage in = {0};
-    in.key = cm_fourcc(key);
-    if (!in.key) return -1;
+    in.key = fourcc;
     in.command = 9;
-    return call(connection, &in, out, error, capacity);
+    int rc = call(connection, &in, out, error, capacity);
+    if (rc == 0 && out->info.size > 0 && out->info.size <= 32) {
+        pthread_mutex_lock(&cm_meta_lock);
+        cm_meta_cache[cm_meta_cursor] = (CMMetaEntry){ connection, fourcc, out->info, 1 };
+        cm_meta_cursor = (cm_meta_cursor + 1) % CM_META_CACHE_SIZE;
+        pthread_mutex_unlock(&cm_meta_lock);
+    }
+    return rc;
 }
 
 int cm_smc_read(uint32_t connection, const char *key, CMValue *value, char *error, size_t capacity) {
+    if (error && capacity) error[0] = '\0';
+    if (!value) {
+        if (error && capacity) snprintf(error, capacity, "Null output buffer for SMC read");
+        return -1;
+    }
     SMCMessage info;
-    if (!value || metadata(connection, key, &info, error, capacity)) return -1;
+    if (metadata(connection, key, &info, error, capacity)) return -1;
     if (info.info.size == 0 || info.info.size > 32) {
         if (error && capacity) snprintf(error, capacity, "SMC key %s unsupported size %u", key, info.info.size);
         return -1;
@@ -135,10 +187,14 @@ int cm_smc_write_fan(uint32_t connection, const char *key, const CMValue *value,
 }
 
 int cm_smc_clear_fan0_override(uint32_t connection, char *error, size_t capacity) {
+    if (error && capacity) error[0] = '\0';
     CMValue target, mode;
-    if (cm_smc_read(connection, "F0Md", &mode, error, capacity) ||
-        mode.type != cm_fourcc("ui8 ") || mode.size != 1 || mode.bytes[0] > 1 ||
-        cm_smc_read(connection, "F0Tg", &target, error, capacity)) return -1;
+    if (cm_smc_read(connection, "F0Md", &mode, error, capacity)) return -1;
+    if (mode.type != cm_fourcc("ui8 ") || mode.size != 1 || mode.bytes[0] > 1) {
+        if (error && capacity) snprintf(error, capacity, "Recovery rejected unexpected F0Md metadata or value");
+        return -1;
+    }
+    if (cm_smc_read(connection, "F0Tg", &target, error, capacity)) return -1;
     if (target.type != cm_fourcc("flt ") || target.size != 4) {
         if (error && capacity) snprintf(error, capacity, "Recovery requires the known Mac14,7 float target");
         return -1;
@@ -218,10 +274,11 @@ int cm_conflicting_controller(char *name, size_t capacity) {
         if (proc_pidpath(pids[i], path, sizeof(path)) <= 0) continue;
         const char *base = strrchr(path, '/');
         base = base ? base + 1 : path;
-        /* Match active fan controllers only. Passive XPC helpers such as
-         * com.crystalidea.macsfancontrol.smcwrite launch idle at boot under
-         * RunAtLoad even when the app is closed and SMC remains automatic;
-         * foreign manual SMC state is still checked directly via F0Md. */
+        /* Match active bundled fan controller apps only. Require a .app bundle
+         * executable path so arbitrary unprivileged binaries named "Stats" etc.
+         * cannot spoof a conflict; passive XPC helpers (like smcwrite) are
+         * covered at the hardware boundary via F0Md. */
+        if (!strstr(path, ".app/Contents/MacOS/")) continue;
         if (!strcmp(base, "Macs Fan Control") || !strcmp(base, "Stats") ||
             !strcmp(base, "TG Pro") || !strcmp(base, "smcFanControl")) {
             if (name && capacity) snprintf(name, capacity, "%s", base);

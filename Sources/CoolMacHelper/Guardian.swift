@@ -26,6 +26,10 @@ final class Guardian: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var lastProgress = AwakeClock.now
     private var lastAppCheck = AwakeClock.now
+    private var lastClientActivity = AwakeClock.now
+    private var lastWorkerRelaunch = 0.0
+    private var cachedConsoleUID: uid_t?
+    private var cachedConsoleUIDAt = -10.0
     /// The bundle this daemon serves; deleting it is the uninstall signal.
     static let appBundlePath = "/Applications/\(Product.name).app"
     private var lastRenew = 0.0
@@ -41,6 +45,8 @@ final class Guardian: @unchecked Sendable {
     private var waitingForExit = false
     private var shutdownRequested = false
     private var uninstallProcess: DispatchSourceProcess?
+    private var installerProcess: DispatchSourceProcess?
+    private var pendingSleepAck: (() -> Void)?
     private var power = PowerObserver()
 
     func start() throws {
@@ -53,18 +59,45 @@ final class Guardian: @unchecked Sendable {
             }
         }
         guard result == 0 else { throw HardwareError("无法注册可信本地 IPC 服务（\(result)）") }
-        try power.start { [weak self] in
+        try power.start(willSleep: { [weak self] allowSleep in
+            guard let self else { allowSleep(); return }
+            self.queue.async { [weak self] in
+                guard let self else { allowSleep(); return }
+                let needsRestore = self.requestedMode != .system || self.ownerSession != nil || hasState("armed")
+                self.requestedMode = .system
+                self.leaseUntil = 0
+                self.ownerSession = nil
+                self.ownerPID = nil
+                self.lastProgress = AwakeClock.now
+                self.status.message = "睡眠前已撤销控制许可并恢复系统自动"
+                guard needsRestore, self.worker?.isRunning == true else {
+                    allowSleep()
+                    return
+                }
+                self.pendingSleepAck?()
+                self.pendingSleepAck = allowSleep
+                self.send(WorkerCommand(operation: .restore))
+                // Bounded 2.5s safety fallback so system sleep is never blocked indefinitely.
+                self.queue.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                    if let ack = self?.pendingSleepAck {
+                        self?.pendingSleepAck = nil
+                        ack()
+                    }
+                }
+            }
+        }, didWake: { [weak self] in
             self?.queue.async { [weak self] in
                 guard let self else { return }
                 self.requestedMode = .system
                 self.leaseUntil = 0
                 self.ownerSession = nil
-                // Time spent asleep is not a stall: restart the liveness window
-                // before the supervisor can compare against a pre-sleep stamp.
+                self.ownerPID = nil
                 self.lastProgress = AwakeClock.now
+                self.lastClientActivity = AwakeClock.now
                 self.send(WorkerCommand(operation: .restore))
-                self.status.message = "睡眠/唤醒后已撤销旧控制许可"            }
-        }
+                self.status.message = "睡眠/唤醒后已撤销旧控制许可"
+            }
+        })
         queue.async { self.launchWorker(recovery: false) }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(100))
@@ -74,10 +107,21 @@ final class Guardian: @unchecked Sendable {
     }
 
     private func consoleUID() -> uid_t? {
+        let now = AwakeClock.now
+        if now - cachedConsoleUIDAt < 2.0 {
+            return cachedConsoleUID
+        }
         var uid: uid_t = 0
         var gid: gid_t = 0
-        guard let name = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid), name as String != "loginwindow", uid >= 500 else { return nil }
-        return uid
+        let resolved: uid_t?
+        if let name = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid), name as String != "loginwindow", uid >= 500 {
+            resolved = uid
+        } else {
+            resolved = nil
+        }
+        cachedConsoleUID = resolved
+        cachedConsoleUIDAt = now
+        return resolved
     }
 
     func handle(_ json: String, uid: UInt32, pid: Int32) -> String {
@@ -85,10 +129,18 @@ final class Guardian: @unchecked Sendable {
             do {
                 guard !shutdownRequested else { throw HardwareError("后台正在退出") }
                 guard consoleUID() == uid else { throw HardwareError("只允许当前登录桌面的用户控制") }
+                lastClientActivity = AwakeClock.now
                 let request = try JSONDecoder().decode(ServiceRequest.self, from: Data(json.utf8))
                 try ProtocolValidation.validate(request)
                 switch request.operation {
-                case .status: break
+                case .status:
+                    if let snapshot = status.snapshot {
+                        if abs(Date().timeIntervalSince1970 - snapshot.sampledAt) > 1.5 {
+                            send(WorkerCommand(operation: .sample))
+                        }
+                    } else {
+                        send(WorkerCommand(operation: .sample))
+                    }
                 case .restore:
                     requestedMode = .system
                     leaseUntil = 0
@@ -128,11 +180,16 @@ final class Guardian: @unchecked Sendable {
                     // is trusted from the caller: only a canonical UUID crosses
                     // this boundary, and the install tool re-verifies the signed
                     // manifest, the digest and the version before touching /.
+                    guard installerProcess == nil else {
+                        throw HardwareError("后台正在执行另一项更新安装")
+                    }
                     guard let identifier = request.updateID else { throw HardwareError("缺少更新标识") }
-                    guard ownerSession == nil, requestedMode == .system, leaseUntil <= ContinuousClock.now else {
+                    guard ownerSession == nil, requestedMode == .system, leaseUntil <= ContinuousClock.now, !hasState("armed") else {
                         throw HardwareError("风扇仍在接管中，先交还系统自动再安装更新")
                     }
-                    guard status.phase == .system || status.phase == .monitoring else {
+                    // Allow `.fault` and `.unavailable` when we hold no override so a
+                    // broken or latched build can still apply a signed recovery update.
+                    guard status.phase == .system || status.phase == .monitoring || status.phase == .fault || status.phase == .unavailable else {
                         throw HardwareError("当前状态不允许安装更新：\(status.phase.rawValue)")
                     }
                     try launchInstaller(identifier: identifier)
@@ -165,6 +222,11 @@ final class Guardian: @unchecked Sendable {
         self.lineBuffer = buffer
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty {
+                // Prevent 100% CPU EOF busy-spin before terminationHandler fires.
+                handle.readabilityHandler = nil
+                return
+            }
             self?.queue.async { [weak self] in self?.receive(data, processID: process.processIdentifier) }
         }
         process.terminationHandler = { [weak self] process in
@@ -196,7 +258,13 @@ final class Guardian: @unchecked Sendable {
                 let event = try JSONDecoder().decode(WorkerEvent.self, from: line)
                 guard event.progress.isFinite, event.progress <= AwakeClock.now + 1 else { throw HardwareError("硬件进度时间无效") }
                 lastProgress = event.progress
-                if event.restored { recoveryConfirmed = true }
+                if event.restored {
+                    recoveryConfirmed = true
+                    if let ack = pendingSleepAck {
+                        pendingSleepAck = nil
+                        ack()
+                    }
+                }
                 let guardianPID = status.guardianPID
                 let previousError = forceRecovery ? status.message : nil
                 status = event.status
@@ -302,7 +370,24 @@ final class Guardian: @unchecked Sendable {
                 return
             }
         }
-        guard worker != nil else { return }
+        guard worker != nil else {
+            if !waitingForExit, !forceRecovery, awake - lastWorkerRelaunch >= 5.0 {
+                lastWorkerRelaunch = awake
+                launchWorker(recovery: hasState("armed"))
+            }
+            return
+        }
+        let idleWithoutClients = leaseUntil <= ContinuousClock.now &&
+            requestedMode == .system && ownerSession == nil &&
+            status.phase != .cooling && status.phase != .boosting &&
+            status.phase != .restoring &&
+            awake - lastClientActivity > 5.0
+        if idleWithoutClients {
+            // Do not poll AppleSMC every second when no UI/CLI client is active
+            // and no fan override is held; keep liveness anchored for when a client returns.
+            lastProgress = awake
+            return
+        }
         if !waitingForExit, awake - lastProgress > 4 {
             interruptWorker("硬件采样卡住或数据过期，已撤销控制许可")
             return
@@ -385,32 +470,35 @@ final class Guardian: @unchecked Sendable {
     /// this daemon being booted out by the package's own preinstall step.
     private func launchInstaller(identifier: String) throws {
         let tool = Product.installToolPath
-        var info = stat()
-        guard lstat(tool, &info) == 0, info.st_uid == 0,
-              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_mode & 0o022 == 0 else {
-            throw HardwareError("更新安装工具不可信：\(tool)")
-        }
-        // The user must be able to read why an update failed without root, so the
-        // child's output goes next to the staged package. O_NOFOLLOW keeps a
-        // planted symlink from redirecting a root write.
-        let log = Product.updateCacheDirectoryAbsolute + "/" + identifier + ".log"
+        try assertRootPath(tool, executable: true)
+        let logFD = try openSafeInstallLog(identifier: identifier)
+        defer { close(logFD) }
+
         var actions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&actions)
+        guard posix_spawn_file_actions_init(&actions) == 0 else {
+            throw HardwareError("无法初始化安装文件动作")
+        }
         defer { posix_spawn_file_actions_destroy(&actions) }
-        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addopen(&actions, 1, log, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
-        posix_spawn_file_actions_addopen(&actions, 2, log, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        guard posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) == 0,
+              posix_spawn_file_actions_adddup2(&actions, logFD, 1) == 0,
+              posix_spawn_file_actions_adddup2(&actions, logFD, 2) == 0 else {
+            throw HardwareError("无法绑定更新安装日志描述符")
+        }
 
         var attributes: posix_spawnattr_t?
-        posix_spawnattr_init(&attributes)
+        guard posix_spawnattr_init(&attributes) == 0 else {
+            throw HardwareError("无法初始化安装进程属性")
+        }
         defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID))
+        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID)) == 0 else {
+            throw HardwareError("无法设置安装会话隔离属性")
+        }
 
         // Every argument must come from withCString: a pointer obtained by
         // implicitly bridging a Swift String is only valid for that one call and
         // would reach posix_spawn dangling.
         var pid: pid_t = 0
-        let status = identifier.withCString { argument in
+        let spawnStatus = identifier.withCString { argument in
             tool.withCString { path in
                 "CoolMacInstallTool".withCString { name in
                     "--install".withCString { option in
@@ -425,15 +513,21 @@ final class Guardian: @unchecked Sendable {
                 }
             }
         }
-        guard status == 0 else {
-            let note = "后台无法启动更新安装工具：posix_spawn errno \(status)\n"
-            try? note.write(toFile: log, atomically: true, encoding: .utf8)
-            _ = chmod(log, 0o644)
-            throw HardwareError("无法启动更新安装工具（errno \(status)）")
+        guard spawnStatus == 0 else {
+            let note = Data("后台无法启动更新安装工具：posix_spawn errno \(spawnStatus)\n".utf8)
+            _ = note.withUnsafeBytes { write(logFD, $0.baseAddress, $0.count) }
+            throw HardwareError("无法启动更新安装工具（errno \(spawnStatus)）")
         }
-        // The daemon runs with umask 077, so the mode requested above is masked
-        // down to 0600. The log is meant to be readable by the desktop user.
-        _ = chmod(log, 0o644)
+        let childPID = pid
+        let source = DispatchSource.makeProcessSource(identifier: childPID, eventMask: .exit, queue: queue)
+        source.setEventHandler { [weak self] in
+            var code: Int32 = 0
+            _ = waitpid(childPID, &code, 0)
+            self?.installerProcess?.cancel()
+            self?.installerProcess = nil
+        }
+        installerProcess = source
+        source.resume()
     }
 
     func shutdownFromSignalQueue() {
@@ -441,6 +535,16 @@ final class Guardian: @unchecked Sendable {
         shutdownRequested = true
         requestedMode = .system
         leaseUntil = 0
+        if let ack = pendingSleepAck {
+            pendingSleepAck = nil
+            ack()
+        }
+        if worker == nil {
+            if hasState("armed") {
+                try? Worker(recoveryOnly: true).run()
+            }
+            exit(hasState("armed") ? 1 : 0)
+        }
         send(WorkerCommand(operation: .shutdown))
         queue.asyncAfter(deadline: .now() + 4) {
             if let worker = self.worker, worker.isRunning { kill(worker.processIdentifier, SIGKILL) }
@@ -458,18 +562,30 @@ final class PowerObserver: @unchecked Sendable {
     private var connection: io_connect_t = 0
     private var notifier: io_object_t = 0
     private var port: IONotificationPortRef?
-    private var handler: (@Sendable () -> Void)?
+    private var willSleepHandler: (@Sendable (@escaping @Sendable () -> Void) -> Void)?
+    private var didWakeHandler: (@Sendable () -> Void)?
 
-    func start(handler: @escaping @Sendable () -> Void) throws {
-        self.handler = handler
+    func start(
+        willSleep: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void,
+        didWake: @escaping @Sendable () -> Void
+    ) throws {
+        self.willSleepHandler = willSleep
+        self.didWakeHandler = didWake
         connection = IORegisterForSystemPower(Unmanaged.passUnretained(self).toOpaque(), &port, { context, _, message, argument in
             guard let context else { return }
             let observer = Unmanaged<PowerObserver>.fromOpaque(context).takeUnretainedValue()
-            if message == cm_power_will_sleep() || message == cm_power_did_wake() {
-                observer.handler?()
-            }
-            if message == cm_power_will_sleep() || message == cm_power_can_sleep() {
-                IOAllowPowerChange(observer.connection, Int(bitPattern: argument))
+            let conn = observer.connection
+            let notificationID = Int(bitPattern: argument)
+            if message == cm_power_will_sleep() {
+                if let handler = observer.willSleepHandler {
+                    handler { IOAllowPowerChange(conn, notificationID) }
+                } else {
+                    IOAllowPowerChange(conn, notificationID)
+                }
+            } else if message == cm_power_did_wake() {
+                observer.didWakeHandler?()
+            } else if message == cm_power_can_sleep() {
+                IOAllowPowerChange(conn, notificationID)
             }
         }, &notifier)
         guard connection != 0, let port, let source = IONotificationPortGetRunLoopSource(port)?.takeUnretainedValue() else { throw HardwareError("无法注册睡眠/唤醒安全通知") }

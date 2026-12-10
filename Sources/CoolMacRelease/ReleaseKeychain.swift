@@ -60,7 +60,7 @@ enum ReleaseKeychain {
         }
         var attributes = baseQuery()
         attributes[kSecValueData as String] = privateKey.rawRepresentation
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         attributes[kSecAttrLabel as String] = "清凉风扇更新签名私钥"
         let status = SecItemAdd(attributes as CFDictionary, nil)
         guard status == errSecSuccess else {

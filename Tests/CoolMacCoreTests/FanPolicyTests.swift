@@ -787,4 +787,35 @@ struct FanPolicyTests {
         #expect(released.action == .system)
         #expect(released.reason.contains("退出阈值"))
     }
+
+    @Test func resetForResamplingWaitsFiveSecondsSoSpinDownInertiaDoesNotInflateBaseline() {
+        var policy = FanPolicy()
+        let first = policy.evaluate(
+            snapshot: snapshot(cpu: 35, gpu: 34, fans: [fan(actual: 2_000, target: 2_000)]),
+            mode: .cool, enhancement: 40, now: 10, sampleAge: 0
+        )
+        #expect(first.action == .targets)
+        #expect(first.targets[0] == 2_800)
+
+        // User reduces enhancement to 10% at t=12 right after Worker restores automatic mode;
+        // rotor is still spinning down at 2750 RPM during the 5-second observation window.
+        policy.resetForResampling(now: 12)
+        for tick in [12.0, 14.0, 16.999] {
+            let observing = policy.evaluate(
+                snapshot: snapshot(cpu: 35, gpu: 34, fans: [fan(actual: 2_750, target: 2_000)]),
+                mode: .cool, enhancement: 10, now: tick, sampleAge: 0
+            )
+            #expect(observing.action == .system)
+            #expect(observing.targets.isEmpty)
+        }
+
+        // Once the 5-second spin-down window completes at t=17, settled 2000 RPM is sampled cleanly.
+        let settled = policy.evaluate(
+            snapshot: snapshot(cpu: 35, gpu: 34, fans: [fan(actual: 2_000, target: 2_000)]),
+            mode: .cool, enhancement: 10, now: 17, sampleAge: 0
+        )
+        #expect(settled.action == .targets)
+        #expect(settled.baselineRPM == 2_000)
+        #expect(abs((settled.targets[0] ?? 0) - 2_200) < 0.001)
+    }
 }

@@ -31,11 +31,18 @@ enum ReleaseCommands {
         try ReleaseFile.requireRegularFile(packagePath, what: "安装包")
         let notes = try resolveNotes(notesArgument)
         let digest = try ReleaseFile.digest(packagePath)
+        guard digest.bytes <= UpdateDownloader.maximumAssetBytes else {
+            throw ReleaseError("安装包体积（\(digest.bytes) 字节）超过客户端接收上限（\(UpdateDownloader.maximumAssetBytes) 字节）")
+        }
         let urlText = try arguments.value("url")
             ?? ReleaseManifest.defaultAssetURL(version: version, packagePath: packagePath)
         let assetURL = try ReleaseManifest.validateAssetURL(urlText, packagePath: packagePath)
         guard let privateKey = try ReleaseKeychain.loadPrivateKey() else {
             throw ReleaseError("登录钥匙串中没有更新私钥（service \(ReleaseKeychain.service) account \(ReleaseKeychain.account)）；请先运行 keygen。本工具不会自动生成或覆盖私钥。")
+        }
+        let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
+        guard publicKeyBase64 == UpdatePublicKey.base64 else {
+            throw ReleaseError("登录钥匙串私钥对应的公钥与客户端内置 UpdatePublicKey.base64 不一致；请先同步 Sources/CoolMacUpdates/UpdatePublicKey.swift 并重新构建应用后再签名。")
         }
 
         let payload = ReleasePayload(
@@ -51,8 +58,10 @@ enum ReleaseCommands {
             version: version
         )
         let envelope = try ReleaseManifest.envelope(payload: payload, privateKey: privateKey)
-        let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
-        let verified = try ReleaseManifest.selfCheck(envelope, publicKeyBase64: publicKeyBase64)
+        guard envelope.count <= UpdateChecker.maximumManifestBytes else {
+            throw ReleaseError("生成的 update.json（\(envelope.count) 字节）超过客户端 256 KiB 上限")
+        }
+        let verified = try ReleaseManifest.selfCheck(envelope, publicKeyBase64: UpdatePublicKey.base64)
         guard verified.schema == ReleaseManifest.schema,
               verified.bundleID == ReleaseManifest.bundleID,
               verified.version == version,
@@ -88,30 +97,27 @@ enum ReleaseCommands {
         let package = try ReleasePublish.asset(packagePath, what: "安装包", suffix: ".pkg")
         let diskImage = try ReleasePublish.asset(diskImagePath, what: "DMG", suffix: ".dmg")
         let manifest = try ReleasePublish.asset(manifestPath, what: "更新清单", suffix: ".json")
-        guard ReleaseFile.basename(diskImagePath).contains(version) else {
-            throw ReleaseError("DMG 文件名不含版本 \(version)，可能是旧产物：\(diskImagePath)")
+        let dmgName = ReleaseFile.basename(diskImagePath)
+        guard dmgName == "CoolMac-\(version).dmg" || dmgName == "清凉风扇-\(version)-arm64.dmg" else {
+            throw ReleaseError("DMG 文件名与发布版本 \(version) 不精确匹配，可能是旧产物：\(diskImagePath)")
         }
 
         let payload = try loadPayload(manifestPath)
-        if let privateKey = try ReleaseKeychain.loadPrivateKey() {
-            let verified = try ReleaseManifest.loadVerified(
-                manifestPath,
-                publicKeyBase64: privateKey.publicKey.rawRepresentation.base64EncodedString()
-            )
-            guard verified.schema == payload.schema,
-                  verified.bundleID == payload.bundleID,
-                  verified.version == payload.version,
-                  verified.build == payload.build,
-                  verified.assetSHA256 == payload.assetSHA256,
-                  verified.assetBytes == payload.assetBytes,
-                  verified.notes == payload.notes
-            else {
-                throw ReleaseError("update.json 经 CoolMacUpdates 解码后与原始负载不一致，拒绝上传")
-            }
-            ReleaseOutput.note("update.json 已用 CoolMacUpdates 重新验签通过。")
-        } else {
-            ReleaseOutput.note("警告：登录钥匙串中没有更新私钥，未能在上传前重新验签 update.json（仍会核对版本与摘要）。")
+        let verified = try ReleaseManifest.loadVerified(
+            manifestPath,
+            publicKeyBase64: UpdatePublicKey.base64
+        )
+        guard verified.schema == payload.schema,
+              verified.bundleID == payload.bundleID,
+              verified.version == payload.version,
+              verified.build == payload.build,
+              verified.assetSHA256 == payload.assetSHA256,
+              verified.assetBytes == payload.assetBytes,
+              verified.notes == payload.notes
+        else {
+            throw ReleaseError("update.json 经 CoolMacUpdates 解码后与原始负载不一致，拒绝上传")
         }
+        ReleaseOutput.note("update.json 已用客户端内置公钥 UpdatePublicKey.base64 重新验签通过。")
         guard payload.version == version else {
             throw ReleaseError("update.json 的版本（\(payload.version)）与 --version（\(version)）不一致")
         }
@@ -137,7 +143,7 @@ enum ReleaseCommands {
         try ReleasePublish.run(version: version, notes: payload.notes, assets: [package, diskImage, manifest])
     }
 
-    /// `--notes` 既接受文件路径也接受字面文本；路径存在但不是普通文件时直接报错，不静默当作文本。
+    /// `--notes` 既接受文件路径也接受字面文本；路径存在但不是普通文件、或形似文件路径却不存在时直接报错，绝不把路径字面串误发布为更新说明。
     static func resolveNotes(_ value: String) throws -> String {
         if let info = try ReleaseFile.infoIfPresent(value) {
             guard (info.st_mode & S_IFMT) == S_IFREG else {
@@ -148,6 +154,11 @@ enum ReleaseCommands {
                 throw ReleaseError("更新说明文件不是 UTF-8 文本：\(value)")
             }
             return try requireNonEmptyNotes(text, source: value)
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.contains(" ") && !trimmed.contains("\n") &&
+           (trimmed.contains("/") || trimmed.hasSuffix(".txt") || trimmed.hasSuffix(".md")) {
+            throw ReleaseError("--notes 形似文件路径但文件不存在：\(value)")
         }
         return try requireNonEmptyNotes(value, source: "命令行文本")
     }

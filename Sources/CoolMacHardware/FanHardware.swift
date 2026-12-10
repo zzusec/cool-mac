@@ -35,6 +35,15 @@ public final class FanHardware {
     public func sample() throws -> HardwareSnapshot {
         var issues = catalogIssues
         let countValue = try smc.number("FNum")
+        if countValue == 0 {
+            issues.append("当前机型没有可控风扇")
+            let temperatures = try sensors.map { sensor in
+                let value = try smc.number(sensor.key)
+                guard value > 0, value < 120 else { throw HardwareError("\(sensor.key)：温度读数无效") }
+                return TemperatureReading(key: sensor.key, name: sensor.name, celsius: value, group: sensor.group)
+            }
+            return HardwareSnapshot(sampledAt: Date().timeIntervalSince1970, model: model, temperatures: temperatures, fans: [], thermalPressure: ProcessInfo.processInfo.thermalState.rawValue, supported: false, issues: issues)
+        }
         guard countValue.rounded() == countValue, countValue >= 1, countValue <= 4 else { throw HardwareError("风扇数量不受支持：\(countValue)") }
         var fans: [FanReading] = []
         for id in 0..<Int(countValue) {
@@ -42,12 +51,13 @@ public final class FanHardware {
             let minimum = try smc.number(prefix + "Mn")
             let maximum = try smc.number(prefix + "Mx")
             let actual = try smc.number(prefix + "Ac")
-            let target = try smc.number(prefix + "Tg")
+            let targetInfo = try smc.read(prefix + "Tg")
+            guard ["flt ", "fpe2"].contains(targetInfo.type), let target = targetInfo.number else {
+                throw HardwareError("\(prefix)Tg：不支持的目标转速类型")
+            }
             let modeValue = try smc.read(prefix + "Md")
             guard modeValue.type == "ui8 ", modeValue.size == 1, let mode = modeValue.number, mode == 0 || mode == 1 else { throw HardwareError("\(prefix)Md：未验证的风扇模式类型或值") }
             guard minimum >= 1000, maximum > minimum, maximum <= 10000, actual >= 0, actual <= maximum * 1.2, target >= 0, target <= maximum * 1.2 else { throw HardwareError("风扇 \(id + 1) 转速范围异常") }
-            let targetInfo = try smc.read(prefix + "Tg")
-            guard ["flt ", "fpe2"].contains(targetInfo.type) else { throw HardwareError("\(prefix)Tg：不支持的目标转速类型") }
             fans.append(FanReading(id: id, actualRPM: actual, minimumRPM: minimum, maximumRPM: maximum, targetRPM: target, manual: mode == 1))
         }
         let temperatures = try sensors.map { sensor in
@@ -103,10 +113,14 @@ public final class FanHardware {
         }
         for fan in snapshot.fans {
             let target = targets[fan.id]!
-            // Seed the target before entering manual mode to avoid a stale low target.
-            try smc.writeFan("F\(fan.id)Tg", number: target, verifyValue: fan.manual)
-            if !fan.manual { try smc.writeFan("F\(fan.id)Md", number: 1) }
-            try smc.writeFan("F\(fan.id)Tg", number: target)
+            if fan.manual {
+                try smc.writeFan("F\(fan.id)Tg", number: target, verifyValue: true)
+            } else {
+                // Seed the target before entering manual mode to avoid a stale low target.
+                try smc.writeFan("F\(fan.id)Tg", number: target, verifyValue: false)
+                try smc.writeFan("F\(fan.id)Md", number: 1)
+                try smc.writeFan("F\(fan.id)Tg", number: target, verifyValue: true)
+            }
         }
     }
 }

@@ -5,7 +5,7 @@ public enum Readback {
     public static func confirmStable(
         target: Double,
         duration: Double = 1,
-        now: () -> Double = { ContinuousClock.now },
+        now: () -> Double = { AwakeClock.now },
         pause: () -> Void = { usleep(50_000) },
         read: () throws -> Double
     ) throws {
@@ -24,7 +24,7 @@ public enum Readback {
         target: Double,
         timeout: Double = 0.4,
         tolerance: Double = 1,
-        now: () -> Double = { ContinuousClock.now },
+        now: () -> Double = { AwakeClock.now },
         pause: () -> Void = { usleep(20_000) },
         read: () throws -> Double
     ) throws -> Double {

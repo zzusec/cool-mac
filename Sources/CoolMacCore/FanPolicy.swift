@@ -75,7 +75,6 @@ public struct FanPolicy: Sendable {
     private var coolingDemand = false
     private var controlStartedAt: Double?
     private var observationStartedAt: Double?
-    private var peakControlTemperature: Double?
     private var commandedTargets: [Int: Double] = [:]
     private var lastSystemTarget: Double?
 
@@ -87,9 +86,19 @@ public struct FanPolicy: Sendable {
         coolingDemand = false
         controlStartedAt = nil
         observationStartedAt = nil
-        peakControlTemperature = nil
         commandedTargets.removeAll()
         lastSystemTarget = nil
+    }
+
+    /// Resets active manual targets while enforcing the post-release observation
+    /// window so rotor spin-down inertia is not sampled as a new system baseline.
+    public mutating func resetForResampling(now: Double, mode: CoolingMode? = nil) {
+        let preservedMode = mode ?? previousMode
+        reset()
+        previousMode = preservedMode
+        if now.isFinite, now >= 0 {
+            observationStartedAt = now
+        }
     }
 
     /// Enhancement-free entry point. Kept so the original temperature-only
@@ -203,7 +212,6 @@ public struct FanPolicy: Sendable {
                 if !coolingDemand {
                     return release(now: now, reason: "已降到 \(Int(Self.exitTemperature))°C 舒适偏好退出阈值；交还系统，至少观察 5 秒。")
                 }
-                peakControlTemperature = max(peakControlTemperature ?? temperature, temperature)
             }
             let limit = enhanced ? Self.enhancedControlDuration : Self.maximumControlDuration
             if now - start >= limit {
@@ -230,7 +238,7 @@ public struct FanPolicy: Sendable {
                 // the peak-drop rule and the duration cap.
                 return PolicyDecision(action: .hold, targets: [:], reason: enhanced
                     ? "增强目标低于已下发目标；保持原目标，不写更低转速。"
-                    : "温度轻微回落或舒适偏好目标降低；保持原目标，不写更低转速，待峰值回落至少 2°C 且接管满 8 秒后交还，上限不变。",
+                    : "温度轻微回落或舒适偏好目标降低；保持原目标，不写更低转速，降到 \(Int(Self.exitTemperature))°C 退出阈值后交还系统。",
                     baselineRPM: baseline, commandedRPM: commandedTargets.values.max())
             }
 
@@ -265,7 +273,6 @@ public struct FanPolicy: Sendable {
 
         let targets = takeoverTargets(fans: snapshot.fans, desired: desired)
         controlStartedAt = now
-        peakControlTemperature = temperature
         commandedTargets = targets
         return PolicyDecision(
             action: .targets,
@@ -372,7 +379,6 @@ public struct FanPolicy: Sendable {
 
     private mutating func release(now: Double, reason: String) -> PolicyDecision {
         controlStartedAt = nil
-        peakControlTemperature = nil
         commandedTargets.removeAll()
         observationStartedAt = now
         return decision(.system, reason)

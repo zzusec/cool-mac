@@ -44,6 +44,10 @@ struct ControlSessionGate {
 
     var isStopped: Bool { stopped != nil }
 
+    func hasDeadlineExpired(now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
+        now >= deadline
+    }
+
     mutating func checkConflict(_ conflict: String?) -> String? {
         if let stopped { return stopped }
         guard let conflict else { return nil }

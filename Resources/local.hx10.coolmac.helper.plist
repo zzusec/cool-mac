@@ -14,7 +14,7 @@
     <key>GroupName</key><string>wheel</string>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
-    <key>ProcessType</key><string>Interactive</string>
+    <key>ProcessType</key><string>Standard</string>
     <key>ExitTimeOut</key><integer>12</integer>
     <key>ThrottleInterval</key><integer>5</integer>
     <key>Umask</key><integer>63</integer>

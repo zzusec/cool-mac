@@ -3,9 +3,9 @@ import Foundation
 
 public enum Product {
     public static let name = "清凉风扇"
-    public static let version = "1.1.30"
+    public static let version = "1.1.31"
     /// Monotonic build number for update comparison. Never reused or decreased.
-    public static let build = 38
+    public static let build = 39
     /// Monotonic hardware commissioning schema. Bump only when SMC write or
     /// restore semantics change, so routine app updates do not re-spin fans.
     public static let commissionSchema = 1
@@ -26,17 +26,57 @@ public enum Product {
     public static let protocolVersion = 3
 
     private static func authorizedHomeDirectory(uid: uid_t) -> String {
-        var entry = passwd()
-        var result: UnsafeMutablePointer<passwd>?
         var buffer = [CChar](repeating: 0, count: 4096)
-        if getpwuid_r(uid, &entry, &buffer, buffer.count, &result) == 0,
-           result != nil, let dir = entry.pw_dir {
-            let path = String(cString: dir)
-            if path.hasPrefix("/Users/"), !path.contains(".."), path.count > "/Users/".count {
-                return path.hasSuffix("/") ? String(path.dropLast()) : path
+        let resolved: String? = buffer.withUnsafeMutableBufferPointer { storage in
+            guard let base = storage.baseAddress else { return nil }
+            var entry = passwd()
+            var result: UnsafeMutablePointer<passwd>?
+            guard getpwuid_r(uid, &entry, base, storage.count, &result) == 0,
+                  result != nil, let dir = entry.pw_dir else {
+                return nil
             }
+            // Copy into a Swift String before `storage` leaves scope so `pw_dir`
+            // never dangles under Release lifetime shrinking.
+            return String(cString: dir)
+        }
+        if let path = resolved,
+           path.hasPrefix("/Users/"), !path.contains(".."), path.count > "/Users/".count {
+            return path.hasSuffix("/") ? String(path.dropLast()) : path
         }
         return "/var/empty"
+    }
+}
+
+@_silgen_name("proc_pidpath")
+private func cm_sys_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
+
+public enum ExecutableIdentity {
+    /// Verifies via the kernel process table (never `argv[0]`) that the running
+    /// process image is the exact root-owned single-link binary at `expectedPath`.
+    public static func verifyRunningRootExecutable(expectedPath: String) throws -> String? {
+        guard geteuid() == 0 else { return "后台组件必须由系统管理员安装后以 root 运行" }
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = pathBuffer.withUnsafeMutableBufferPointer { storage -> Int32 in
+            guard let base = storage.baseAddress else { return 0 }
+            return cm_sys_proc_pidpath(getpid(), base, UInt32(storage.count))
+        }
+        guard length > 0 else { return "无法通过内核核实当前进程可执行文件路径" }
+        let actualPath = String(decoding: pathBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        var expectedStat = stat()
+        var actualStat = stat()
+        guard lstat(expectedPath, &expectedStat) == 0,
+              lstat(actualPath, &actualStat) == 0,
+              actualPath == expectedPath,
+              expectedStat.st_dev == actualStat.st_dev,
+              expectedStat.st_ino == actualStat.st_ino,
+              expectedStat.st_uid == 0,
+              expectedStat.st_nlink == 1,
+              (expectedStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              (expectedStat.st_mode & 0o022) == 0,
+              (expectedStat.st_mode & 0o111) != 0 else {
+            return "拒绝从非受保护安装路径运行高权限组件：\(actualPath)"
+        }
+        return nil
     }
 }
 

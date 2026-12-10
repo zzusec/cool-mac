@@ -50,22 +50,24 @@ if [[ -e "$HELPER" || -L "$HELPER" ]]; then
     assert_dir '/Library/Application Support'
     assert_dir '/Library/Application Support/CoolMac'
     assert_file "$HELPER" 755
-    assert_file "$MANIFEST" 644
     /usr/bin/codesign --verify --strict --verbose=2 "$HELPER"
-    if "$HELPER" --prepare-upgrade; then
+    if [[ -e "$MANIFEST" && ! -L "$MANIFEST" ]] && assert_file "$MANIFEST" 644 && "$HELPER" --prepare-upgrade; then
         printf '既有后台已停止，自动恢复已由已安装 helper 确认；继续升级。\n'
     else
         # Replacement requires every old writer to stop. If we own a pending
         # override, the new recovery code must finish it before service startup.
         # An unowned manual mode must instead be left untouched: it cannot be
         # restored by this app, but must not prevent replacing stopped files.
+        /bin/launchctl bootout system/local.hx10.coolmac.helper >/dev/null 2>&1 || true
         if /bin/launchctl print system/local.hx10.coolmac.helper >/dev/null 2>&1; then fail '旧服务仍在运行，禁止替换恢复组件。'; fi
-        if /usr/bin/pgrep -f '^/Library/PrivilegedHelperTools/local.hx10.coolmac.helper( |$)' >/dev/null; then
+        if /usr/bin/pgrep -u 0 -f '^/Library/PrivilegedHelperTools/local[.]hx10[.]coolmac[.]helper( |$)' >/dev/null; then
             fail '旧控制进程仍在运行，禁止替换恢复组件。'
         else
             [[ "$?" -eq 1 ]] || fail '无法确认旧控制进程已停止。'
         fi
-        assert_dir '/var/db/CoolMac'
+        if [[ -e '/var/db/CoolMac' || -L '/var/db/CoolMac' ]]; then
+            assert_dir '/var/db/CoolMac'
+        fi
         if [[ -e '/var/db/CoolMac/armed' || -L '/var/db/CoolMac/armed' ]]; then
             assert_file '/var/db/CoolMac/armed' 600
             if [[ -e '/var/db/CoolMac/recovery-upgrade' || -L '/var/db/CoolMac/recovery-upgrade' ]]; then

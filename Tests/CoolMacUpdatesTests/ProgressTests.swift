@@ -99,6 +99,78 @@ private func manifest(for payload: Data, url: URL) -> UpdateManifest {
     #expect(samples.last?.received == payload.count)
 }
 
+private final class StreamingStubProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var handlers: [URL: (Int, [String: String]?, [Data])] = [:]
+
+    static func register(url: URL, status: Int, headers: [String: String]?, chunks: [Data]) {
+        lock.lock(); defer { lock.unlock() }
+        handlers[url] = (status, headers, chunks)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let match = request.url.flatMap { Self.handlers[$0] }
+        Self.lock.unlock()
+        guard let (status, headers, chunks) = match, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        for chunk in chunks {
+            client?.urlProtocol(self, didLoad: chunk)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Test func realURLSessionTransportStreamsProgressAndEnforcesByteLimitWithoutContentLength() async throws {
+    let config = URLSessionUpdateTransport.credentialFreeConfiguration
+    config.protocolClasses = [StreamingStubProtocol.self]
+    let transport = URLSessionUpdateTransport(configuration: config)
+    let okURL = URL(string: "https://objects.githubusercontent.com/coolmac-test/CoolMac-ok.pkg")!
+
+    let chunk = Data(repeating: 0x5A, count: 40 * 1024)
+    StreamingStubProtocol.register(
+        url: okURL,
+        status: 200,
+        headers: ["Content-Length": "\(chunk.count * 3)"],
+        chunks: [chunk, chunk, chunk]
+    )
+    let recorder = Recorder()
+    let (downloaded, _) = try await transport.download(from: okURL, byteLimit: 256 * 1024, timeout: 5) { received, expected in
+        recorder.record(received: received, expected: expected)
+    }
+    #expect(downloaded.count == chunk.count * 3)
+    let samples = recorder.samples
+    #expect(samples.count >= 4)
+    #expect(samples.first?.received == 0)
+    #expect(samples.last?.received == chunk.count * 3)
+    #expect(samples.allSatisfy { $0.expected == Int64(chunk.count * 3) })
+
+    // Streaming payload without Content-Length exceeding byteLimit must abort with assetTooLarge.
+    let hugeURL = URL(string: "https://objects.githubusercontent.com/coolmac-test/CoolMac-huge.pkg")!
+    StreamingStubProtocol.register(
+        url: hugeURL,
+        status: 200,
+        headers: nil,
+        chunks: [Data(repeating: 0x33, count: 2048)]
+    )
+    do {
+        _ = try await transport.download(from: hugeURL, byteLimit: 512, timeout: 5) { _, _ in }
+        Issue.record("Oversized chunked stream was not rejected")
+    } catch let UpdateError.assetTooLarge(limit, reported) {
+        #expect(limit == 512)
+        #expect(reported == 513)
+    }
+}
+
 /// Progress callbacks arrive off the main thread, so the record is locked.
 private final class Recorder: @unchecked Sendable {
     struct Sample { let received: Int; let expected: Int64 }

@@ -30,8 +30,9 @@ enum InstallFileGuard {
         return value
     }
 
-    /// 逐段检查绝对路径：每段都必须是真实目录（拒绝符号链接），且不可由非属主写入。
-    static func requireDirectoryChain(_ path: String, finalOwner: uid_t) throws {
+    /// 逐段通过 `openat(O_DIRECTORY | O_NOFOLLOW)` 打开并校验绝对路径：
+    /// 每段都必须是真实目录（拒绝符号链接），不可由非属主写入，返回已锁定的末级目录 FD，消除路径重解析 TOCTOU。
+    static func openVerifiedDirectoryChain(_ path: String, finalOwner: uid_t) throws -> Int32 {
         guard path.hasPrefix("/") else {
             throw InstallError("路径必须是绝对路径：\(path)")
         }
@@ -39,20 +40,50 @@ enum InstallFileGuard {
         guard !components.isEmpty else {
             throw InstallError("路径为空：\(path)")
         }
+        var dirFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw InstallError("无法打开根目录 /：\(String(cString: strerror(errno)))")
+        }
+        var succeeded = false
+        defer { if !succeeded && dirFD >= 0 { close(dirFD) } }
         var current = ""
         for (index, component) in components.enumerated() {
             current += "/" + component
-            let value = try info(current)
+            let nextFD = component.withCString { name in
+                openat(dirFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            guard nextFD >= 0 else {
+                throw InstallError("路径组件不是普通目录或无法安全打开（拒绝符号链接）：\(current)：\(String(cString: strerror(errno)))")
+            }
+            close(dirFD)
+            dirFD = nextFD
+            var value = stat()
+            guard fstat(dirFD, &value) == 0 else {
+                throw InstallError("无法读取目录属性 \(current)：\(String(cString: strerror(errno)))")
+            }
             guard (value.st_mode & S_IFMT) == S_IFDIR else {
                 throw InstallError("路径组件不是普通目录（拒绝符号链接）：\(current)")
             }
             guard (value.st_mode & 0o022) == 0 else {
                 throw InstallError("路径组件允许非属主写入：\(current)")
             }
-            if index == components.count - 1, value.st_uid != finalOwner {
-                throw InstallError("目录不属于 UID \(finalOwner)：\(current)（本机专用路径）")
+            if index == components.count - 1 {
+                guard value.st_uid == finalOwner else {
+                    throw InstallError("目录不属于 UID \(finalOwner)：\(current)（本机专用路径）")
+                }
+            } else {
+                guard value.st_uid == 0 || value.st_uid == finalOwner else {
+                    throw InstallError("路径父组件属主不受信任（UID \(value.st_uid)）：\(current)")
+                }
             }
         }
+        succeeded = true
+        return dirFD
+    }
+
+    static func requireDirectoryChain(_ path: String, finalOwner: uid_t) throws {
+        let fd = try openVerifiedDirectoryChain(path, finalOwner: finalOwner)
+        close(fd)
     }
 
     private static func requireSafeRegularFile(
@@ -79,14 +110,22 @@ enum InstallFileGuard {
         }
     }
 
-    /// 打开并检查一个受信来源的普通文件（不跟随符号链接）。
+    /// 打开并检查一个受信来源的普通文件（不跟随符号链接，加 O_NONBLOCK 防止命名管道 FIFO 永久阻塞 root 进程）。
     private static func openSafe(
         _ path: String,
+        inDirectoryFD dirFD: Int32? = nil,
         what: String,
         owner: uid_t,
         maximumBytes: Int
     ) throws -> (descriptor: Int32, info: stat) {
-        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+        let descriptor: Int32
+        if let dirFD {
+            let name = (path as NSString).lastPathComponent
+            descriptor = name.withCString { openat(dirFD, $0, flags) }
+        } else {
+            descriptor = open(path, flags)
+        }
         guard descriptor >= 0 else {
             throw InstallError("无法打开\(what)：\(path)：\(String(cString: strerror(errno)))")
         }
@@ -102,16 +141,21 @@ enum InstallFileGuard {
             close(descriptor)
             throw error
         }
+        let currentFlags = fcntl(descriptor, F_GETFL)
+        if currentFlags >= 0 {
+            _ = fcntl(descriptor, F_SETFL, currentFlags & ~O_NONBLOCK)
+        }
         return (descriptor, value)
     }
 
     static func readRegularFile(
         _ path: String,
+        inDirectoryFD dirFD: Int32? = nil,
         owner: uid_t,
         maximumBytes: Int,
         what: String
     ) throws -> Data {
-        let (descriptor, value) = try openSafe(path, what: what, owner: owner, maximumBytes: maximumBytes)
+        let (descriptor, value) = try openSafe(path, inDirectoryFD: dirFD, what: what, owner: owner, maximumBytes: maximumBytes)
         defer { close(descriptor) }
         var data = Data()
         data.reserveCapacity(Int(value.st_size))
@@ -161,6 +205,7 @@ enum InstallFileGuard {
     /// 复制到新建的 root 私有目标文件（O_EXCL，权限 0600），并 fsync。
     static func copyRegularFile(
         from source: String,
+        inDirectoryFD dirFD: Int32? = nil,
         to destination: String,
         owner: uid_t,
         maximumBytes: Int,
@@ -168,6 +213,7 @@ enum InstallFileGuard {
     ) throws {
         let (sourceDescriptor, sourceInfo) = try openSafe(
             source,
+            inDirectoryFD: dirFD,
             what: what,
             owner: owner,
             maximumBytes: maximumBytes
@@ -216,11 +262,11 @@ enum InstallFileGuard {
         }
     }
 
-    /// 暂存根目录（/var/db/CoolMac）：必须是 root 拥有、非属主不可写；缺失时按 0700 创建。
+    /// 暂存根目录（/var/db/CoolMac）：必须是 root 拥有、仅 root 可访问（0700）；缺失时按 0700 创建。
     static func requireStagingRoot(_ path: String) throws {
         if let existing = try infoIfPresent(path) {
-            guard (existing.st_mode & S_IFMT) == S_IFDIR, existing.st_uid == 0, (existing.st_mode & 0o022) == 0 else {
-                throw InstallError("暂存根目录不安全（要求 root 拥有的普通目录且不可由非 root 写入）：\(path)")
+            guard (existing.st_mode & S_IFMT) == S_IFDIR, existing.st_uid == 0, (existing.st_mode & 0o077) == 0 else {
+                throw InstallError("暂存根目录不安全（要求 root 拥有的 0700 私有目录）：\(path)")
             }
             return
         }

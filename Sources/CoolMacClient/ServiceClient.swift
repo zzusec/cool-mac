@@ -8,7 +8,14 @@ public enum ServiceClientError: Error, LocalizedError, Sendable {
     case transport(String)
     case invalidResponse(String)
     case unsupportedVersion(Int)
-    case rejected(String)
+    case rejected(String, ServiceStatus)
+
+    public var isUnauthorized: Bool {
+        if case .transport(let detail) = self {
+            return detail.hasPrefix("unauthorized:")
+        }
+        return false
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -22,7 +29,7 @@ public enum ServiceClientError: Error, LocalizedError, Sendable {
             "后台响应无效：\(detail)"
         case .unsupportedVersion(let version):
             "后台协议版本不兼容（收到 \(version)，需要 \(Product.protocolVersion)）"
-        case .rejected(let detail):
+        case .rejected(let detail, _):
             "后台拒绝请求：\(detail)"
         }
     }
@@ -90,7 +97,7 @@ public actor ServiceClient {
             throw ServiceClientError.unsupportedVersion(response.status.version)
         }
         guard response.ok else {
-            throw ServiceClientError.rejected(response.error ?? response.status.message)
+            throw ServiceClientError.rejected(response.error ?? response.status.message, response.status)
         }
         return response
     }

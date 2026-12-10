@@ -15,8 +15,8 @@ struct InstallToolMain {
         signal(SIGPIPE, SIG_IGN)
         do {
             let uuid = try parseArguments(Array(CommandLine.arguments.dropFirst()))
-            guard geteuid() == 0 else {
-                throw InstallError("必须以 root 运行（由 macOS 系统授权流程调用）；当前 EUID \(geteuid())")
+            if let reason = try ExecutableIdentity.verifyRunningRootExecutable(expectedPath: InstallConstants.installToolPath) {
+                throw InstallError(reason)
             }
             try Installer(uuid: uuid).run()
         } catch let error as InstallError {
@@ -56,17 +56,31 @@ struct Installer {
     private var packagePath: String { InstallConstants.cacheDirectory + "/" + uuid + ".pkg" }
     private var manifestPath: String { InstallConstants.cacheDirectory + "/" + uuid + ".json" }
     private var stagingDirectory: String { InstallConstants.stagingRoot + "/staging-" + uuid }
+    private var lockPath: String { InstallConstants.stagingRoot + "/install.lock" }
 
     func run() throws {
         print("CoolMacInstallTool：uuid=\(uuid)")
         print("更新缓存目录（本机专用）：\(InstallConstants.cacheDirectory)")
 
-        try InstallFileGuard.requireDirectoryChain(
+        try InstallFileGuard.requireStagingRoot(InstallConstants.stagingRoot)
+        let lockFD = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else {
+            throw InstallError("无法打开更新安装互斥锁：\(lockPath)")
+        }
+        defer { close(lockFD) }
+        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+            throw InstallError("另一项更新安装正在进行，拒绝并发安装")
+        }
+
+        let cacheDirFD = try InstallFileGuard.openVerifiedDirectoryChain(
             InstallConstants.cacheDirectory,
             finalOwner: InstallConstants.cacheOwnerUID
         )
+        defer { close(cacheDirFD) }
+
         let envelope = try InstallFileGuard.readRegularFile(
             manifestPath,
+            inDirectoryFD: cacheDirFD,
             owner: InstallConstants.cacheOwnerUID,
             maximumBytes: InstallConstants.maximumManifestBytes,
             what: "更新清单"
@@ -75,7 +89,7 @@ struct Installer {
         try InstallGate.requirePackageDigestFormat(manifest)
         try InstallGate.requireUpgrade(to: manifest)
 
-        let staged = try stage()
+        let staged = try stage(cacheDirFD: cacheDirFD)
         defer { InstallFileGuard.removeStagingDirectory(stagingDirectory) }
 
         let stagedDigest = try InstallFileGuard.digest(
@@ -94,13 +108,14 @@ struct Installer {
         print("安装完成：\(InstallConstants.appBundlePath) 已更新到 \(manifest.version)（build \(manifest.build)）")
     }
 
-    /// 在 root 私有目录建立暂存副本；来源仍从固定缓存路径读取并逐项检查。
-    private func stage() throws -> String {
+    /// 在 root 私有目录建立暂存副本；来源直接从已锁定校验的缓存目录 FD 读取并逐项检查。
+    private func stage(cacheDirFD: Int32) throws -> String {
         try InstallFileGuard.requireStagingRoot(InstallConstants.stagingRoot)
         try InstallFileGuard.createPrivateDirectory(stagingDirectory)
         let destination = stagingDirectory + "/" + uuid + ".pkg"
         try InstallFileGuard.copyRegularFile(
             from: packagePath,
+            inDirectoryFD: cacheDirFD,
             to: destination,
             owner: InstallConstants.cacheOwnerUID,
             maximumBytes: InstallConstants.maximumPackageBytes,

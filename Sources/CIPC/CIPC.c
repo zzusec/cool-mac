@@ -305,7 +305,6 @@ static bool cm_authorized(xpc_object_t message, xpc_connection_t peer,
     if (SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &information) != errSecSuccess) goto out;
     CFTypeRef hash = CFDictionaryGetValue(information, kSecCodeInfoUnique);
     allowed = hash && CFGetTypeID(hash) == CFDataGetTypeID() && CFSetContainsValue(policy->hashes, hash);
-    if (allowed) allowed = SecCodeCheckValidity(code, kSecCSDefaultFlags, NULL) == errSecSuccess;
     if (allowed) { *uid = (uint32_t)sender_uid; *pid = (int32_t)sender_pid; }
 out:
     if (information) CFRelease(information);
@@ -314,14 +313,15 @@ out:
 }
 static void cm_server_message(struct cm_peer *p, xpc_object_t message) {
     if (xpc_get_type(message) == XPC_TYPE_ERROR) { cm_peer_unlink(p); return; }
-    if (p->server->stopped || xpc_get_type(message) != XPC_TYPE_DICTIONARY) return;
+    if (p->server->stopped || xpc_get_type(message) != XPC_TYPE_DICTIONARY) { cm_peer_unlink(p); return; }
     xpc_object_t reply = xpc_dictionary_create_reply(message);
-    if (!reply) return; /* all public operations require a reply context */
+    if (!reply) { cm_peer_unlink(p); return; } /* all public operations require a reply context */
     uint32_t uid = 0;
     int32_t pid = 0;
     if (!cm_authorized(message, p->connection, &p->server->policy, &uid, &pid)) {
         cm_reply_error(reply, p->connection, "unauthorized: sender UID or dynamic code signature is not authorized");
         xpc_release(reply);
+        cm_peer_unlink(p);
         return;
     }
     xpc_object_t data = xpc_dictionary_get_value(message, "json");
@@ -376,7 +376,8 @@ int cm_server_start(const char *service, const char *manifest_path, cm_request_h
             }
             if (xpc_get_type(event) != XPC_TYPE_CONNECTION) return;
             xpc_connection_t connection = (xpc_connection_t)event;
-            if (s->stopped || s->peer_count >= CM_MAX_PEERS) {
+            if (s->stopped || s->peer_count >= CM_MAX_PEERS ||
+                xpc_connection_get_euid(connection) != s->policy.uid) {
                 xpc_connection_set_event_handler(connection, ^(xpc_object_t ignored) { (void)ignored; });
                 xpc_connection_activate(connection);
                 xpc_connection_cancel(connection);
@@ -404,6 +405,11 @@ int cm_server_start(const char *service, const char *manifest_path, cm_request_h
             /* One short-lived transport per request; never a control lease.
              * Bound idle peers so untrusted clients cannot hold all slots forever. */
             p->timeout = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, cm_server_queue);
+            if (!p->timeout) {
+                xpc_connection_activate(connection);
+                cm_peer_unlink(p);
+                return;
+            }
             xpc_retain(connection); /* timer keeps p's connection/finalizer alive */
             dispatch_source_set_event_handler(p->timeout, ^{ cm_peer_unlink(p); });
             dispatch_source_set_cancel_handler(p->timeout, ^{ xpc_release(connection); });
@@ -430,6 +436,7 @@ struct cm_client {
     atomic_uint references;
     bool completed;
     xpc_connection_t connection;
+    dispatch_source_t timeout;
     dispatch_queue_t queue;
     void (*completion)(const char *, const char *, void *);
     void *context;
@@ -444,6 +451,12 @@ static void cm_client_release(struct cm_client *c) {
 static void cm_client_finish(struct cm_client *c, const char *response, const char *error) {
     if (c->completed) return;
     c->completed = true;
+    if (c->timeout) {
+        dispatch_source_t timer = c->timeout;
+        c->timeout = NULL;
+        dispatch_source_cancel(timer);
+        dispatch_release(timer);
+    }
     void (*completion)(const char *, const char *, void *) = c->completion;
     void *context = c->context;
     c->completion = NULL;
@@ -515,19 +528,27 @@ void cm_client_request(const char *service, const char *json,
     xpc_connection_activate(c->connection);
     xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
     xpc_dictionary_set_data(message, "json", json, length);
-    /* Each outstanding block owns one reference, even after completion.
-     * Cancellation delivers the outstanding reply handler with an XPC error.
-     * The timeout block always releases its reference at the 3-second deadline. */
-    atomic_fetch_add_explicit(&c->references, 2, memory_order_relaxed);
+    /* Cancelable timer source: completed requests release immediately instead of
+     * holding cm_client and its queue alive for the full 3-second timeout window. */
+    c->timeout = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, c->queue);
+    if (c->timeout) {
+        atomic_fetch_add_explicit(&c->references, 1, memory_order_relaxed);
+        dispatch_source_set_event_handler(c->timeout, ^{
+            cm_client_finish(c, NULL, "timeout: helper did not respond within 3 seconds");
+        });
+        dispatch_source_set_cancel_handler(c->timeout, ^{
+            cm_client_release(c);
+        });
+        dispatch_source_set_timer(c->timeout, dispatch_time(DISPATCH_TIME_NOW, CM_CLIENT_TIMEOUT_SECONDS * NSEC_PER_SEC),
+                                  DISPATCH_TIME_FOREVER, 100 * NSEC_PER_MSEC);
+        dispatch_resume(c->timeout);
+    }
+    atomic_fetch_add_explicit(&c->references, 1, memory_order_relaxed);
     xpc_connection_send_message_with_reply(c->connection, message, c->queue, ^(xpc_object_t reply) {
         cm_client_reply(c, reply);
         cm_client_release(c);
     });
     xpc_release(message);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, CM_CLIENT_TIMEOUT_SECONDS * NSEC_PER_SEC), c->queue, ^{
-        cm_client_finish(c, NULL, "timeout: helper did not respond within 3 seconds");
-        cm_client_release(c);
-    });
     cm_client_release(c);
 }
 int cm_code_hash(const char *path, char *output, size_t capacity) {

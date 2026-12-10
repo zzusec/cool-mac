@@ -123,15 +123,45 @@ public struct URLSessionUpdateTransport: UpdateTransport, @unchecked Sendable {
         }
     }
 
-    /// Runs the request under a hard deadline. `URLSession`'s own request timeout
-    /// is only advisory across redirects, so the deadline is enforced here too.
+    /// Runs the request under a hard deadline and streams bytes incrementally so
+    /// `byteLimit` is enforced before buffering arbitrary data and `progress`
+    /// fires reliably (`URLSession.data(for:delegate:)` never calls `didReceive`).
     private func fetch(_ request: URLRequest, guardrail: TransferGuard, timeout: Double) async throws -> (Data, URLResponse) {
         let session = self.session
+        let limit = guardrail.limit
         return try await withThrowingTaskGroup(of: Data.self) { group in
             group.addTask {
-                let (data, response) = try await session.data(for: request, delegate: guardrail)
+                let (bytes, response) = try await session.bytes(for: request, delegate: guardrail)
                 guardrail.record(response: response)
-                return data
+                let announced = response.expectedContentLength
+                if announced > 0 && announced > Int64(limit) {
+                    guardrail.markExceeded()
+                    throw UpdateError.assetTooLarge(limit: limit, reported: Int(clamping: announced))
+                }
+                var buffer = Data()
+                if announced > 0 && announced <= Int64(limit) {
+                    buffer.reserveCapacity(Int(announced))
+                }
+                guardrail.reportProgress(received: 0, expected: announced)
+                var chunk = [UInt8]()
+                chunk.reserveCapacity(32 * 1024)
+                for try await byte in bytes {
+                    chunk.append(byte)
+                    if buffer.count + chunk.count > limit {
+                        guardrail.markExceeded()
+                        throw UpdateError.assetTooLarge(limit: limit, reported: buffer.count + chunk.count)
+                    }
+                    if chunk.count >= 32 * 1024 {
+                        buffer.append(contentsOf: chunk)
+                        chunk.removeAll(keepingCapacity: true)
+                        guardrail.reportProgress(received: buffer.count, expected: announced)
+                    }
+                }
+                if !chunk.isEmpty {
+                    buffer.append(contentsOf: chunk)
+                    guardrail.reportProgress(received: buffer.count, expected: announced)
+                }
+                return buffer
             }
             if timeout > 0 {
                 let clamped = min(timeout, 3600)
@@ -169,7 +199,7 @@ enum UpdateHTTP {
 /// `UpdateError` instead of a generic cancellation.
 final class TransferGuard: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private let byteLimit: Int
+    let limit: Int
     private let progress: (@Sendable (Int, Int64) -> Void)?
     private var receivedBytes = 0
     private var exceeded = false
@@ -177,9 +207,21 @@ final class TransferGuard: NSObject, URLSessionDataDelegate, @unchecked Sendable
     private var storedResponse: URLResponse?
 
     init(byteLimit: Int, progress: (@Sendable (Int, Int64) -> Void)? = nil) {
-        self.byteLimit = byteLimit
+        self.limit = byteLimit
         self.progress = progress
         super.init()
+    }
+
+    func markExceeded() {
+        lock.lock(); exceeded = true; lock.unlock()
+    }
+
+    func reportProgress(received: Int, expected: Int64) {
+        lock.lock()
+        receivedBytes = received
+        if received > limit { exceeded = true }
+        lock.unlock()
+        progress?(received, expected)
     }
 
     var didExceedByteLimit: Bool {
@@ -232,7 +274,7 @@ final class TransferGuard: NSObject, URLSessionDataDelegate, @unchecked Sendable
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
         receivedBytes += data.count
-        if receivedBytes > byteLimit { exceeded = true }
+        if receivedBytes > limit { exceeded = true }
         let over = exceeded
         let received = receivedBytes
         let expected = dataTask.response?.expectedContentLength ?? -1

@@ -3,6 +3,12 @@ import Darwin
 import CoolMacCore
 import CoolMacHardware
 
+private struct PreconditionRejected: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+    init(_ message: String) { self.message = message }
+}
+
 final class Worker {
     private let hardware: FanHardware
     private var policy = FanPolicy()
@@ -18,6 +24,8 @@ final class Worker {
     private var automaticConfirmed = false
     private var enhancement = 0
     private var lastTick: Double = 0
+    private var lastConflictCheck: Double = -10
+    private var cachedConflict: String?
     private let input = LineBuffer()
     private var lockFD: Int32 = -1
     private let recoveryOnly: Bool
@@ -27,9 +35,12 @@ final class Worker {
         let descriptor = open(statePath("writer.lock"), O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw HardwareError("无法打开受保护的风扇写入锁") }
         var initialized = false
-        defer { if !initialized { close(descriptor) } }
+        defer {
+            if !initialized {
+                close(descriptor)
+            }
+        }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw HardwareError("旧控制进程仍持有写入锁，禁止并发接管") }
-        lockFD = descriptor
         hardware = try FanHardware(discoverSensors: !recoveryOnly)
         status.workerPID = getpid()
         // Read the durable state before recovery runs. A leftover ownership
@@ -45,29 +56,41 @@ final class Worker {
             try restore()
             status.message = StartupJournal.interruptedMessage
         }
-        if recoveryOnly { initialized = true; return }
+        if recoveryOnly {
+            lockFD = descriptor
+            initialized = true
+            return
+        }
         let snapshot = try hardware.sample()
         status.snapshot = snapshot
         automaticConfirmed = snapshot.fans.allSatisfy { !$0.manual }
         let storedFingerprint = try? String(contentsOfFile: statePath("commissioned"), encoding: .utf8)
         let currentFingerprint = fingerprint(snapshot)
-        status.commissioned = CommissioningFingerprint.matches(
+        let matched = CommissioningFingerprint.matches(
             stored: storedFingerprint,
             model: snapshot.model,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             fans: snapshot.fans
         )
-        if status.commissioned && storedFingerprint != currentFingerprint {
+        if matched && storedFingerprint != currentFingerprint {
             try? putState("commissioned", text: currentFingerprint)
         }
         if startup == .faulted {
+            status.commissioned = false
             status.phase = .fault
             status.message = StartupJournal.faultMessage(recorded: try? String(contentsOfFile: statePath("fault"), encoding: .utf8))
+        } else {
+            status.commissioned = matched
+            status.phase = .system
+            if startup == .clean {
+                status.message = "系统自动控制"
+            }
         }
         if snapshot.fans.contains(where: \.manual) {
-            status.phase = .fault
+            status.phase = .unavailable
             status.message = "风扇已处于其他程序的手动模式；请先在原程序恢复系统自动"
         }
+        lockFD = descriptor
         initialized = true
     }
 
@@ -86,7 +109,15 @@ final class Worker {
         try FileHandle.standardOutput.write(contentsOf: encodeLine(WorkerEvent(status: status, progress: AwakeClock.now, restored: restored, commissioningCompleted: commissioned)))
     }
 
-    private func restore(resetPolicy: Bool = true) throws {
+    private func currentConflict(now: Double, force: Bool = false) throws -> String? {
+        if force || now - lastConflictCheck >= 3.0 {
+            cachedConflict = try hardware.conflictingController()
+            lastConflictCheck = now
+        }
+        return cachedConflict
+    }
+
+    private func restore(resetPolicy: Bool = true, preserveMode: Bool = false, clearEnhancement: Bool = true) throws {
         automaticConfirmed = false
         if hasState("armed") {
             let record = try JSONDecoder().decode(OwnershipRecord.self, from: Data(contentsOf: URL(fileURLWithPath: statePath("armed"))))
@@ -102,15 +133,26 @@ final class Worker {
                 throw HardwareError("恢复时发现未知模式，禁止写入")
             }
             try removeState("armed")
-        } else {
-            guard try hardware.smc.number("F0Md") == 0 else { throw HardwareError("手动模式不属于本程序，未擅自覆盖其他控制器") }
+            guard try hardware.smc.number("F0Md") == 0 else { throw HardwareError("自动模式最终确认失败") }
+        } else if !recoveryOnly {
+            let count = (try? hardware.smc.number("FNum")) ?? 0
+            if count >= 1 {
+                guard try hardware.smc.number("F0Md") == 0 else {
+                    throw PreconditionRejected("手动模式不属于本程序，未擅自覆盖其他控制器")
+                }
+            }
         }
-        guard try hardware.smc.number("F0Md") == 0 else { throw HardwareError("自动模式最终确认失败") }
         automaticConfirmed = true
         expectedTargets = [:]
         responseFailures = 0
         if resetPolicy { policy.reset() }
-        status.selectedMode = .system
+        if clearEnhancement {
+            enhancement = 0
+            status.enhancement = 0
+        }
+        if !preserveMode {
+            status.selectedMode = .system
+        }
         status.phase = StartupJournal.phaseAfterRestore(hasRecordedFault: hasState("fault"))
         if status.phase == .fault {
             status.message = StartupJournal.faultMessage(recorded: try? String(contentsOfFile: statePath("fault"), encoding: .utf8))
@@ -169,15 +211,26 @@ final class Worker {
             if status.phase != .fault { status.message = "已确认系统自动控制" }
             try emit(restored: true)
         case .commission:
-            guard commissionUntil == nil else { throw HardwareError("安全自检正在进行") }
+            guard commissionUntil == nil else { throw PreconditionRejected("安全自检正在进行") }
+            let snapshot = try hardware.sample()
+            status.snapshot = snapshot
+            guard snapshot.supported else { throw PreconditionRejected("硬件自检不受支持") }
+            if let conflict = try currentConflict(now: now, force: true) {
+                throw PreconditionRejected("请先退出 \(conflict)，避免两个程序争用风扇")
+            }
+            guard snapshot.fans.allSatisfy({ !$0.manual }) else {
+                throw PreconditionRejected("安全自检要求风扇先处于系统自动")
+            }
+            let highSystemDemand = snapshot.fans.contains { fan in
+                max(fan.actualRPM, fan.targetRPM) > max(fan.minimumRPM, fan.maximumRPM * Enhancement.maximumManualFraction)
+            }
+            guard !highSystemDemand else {
+                throw PreconditionRejected("系统当前正在高转速散热，请待温度回落后再执行安全自检")
+            }
             status.commissioned = false
             status.phase = .monitoring
             status.message = "安全自检：正在确认系统自动模式"
             try emit()
-            let snapshot = try hardware.sample()
-            guard snapshot.supported else { throw HardwareError("硬件自检不受支持") }
-            if let conflict = try hardware.conflictingController() { throw HardwareError("请先退出 \(conflict)，避免两个程序争用风扇") }
-            guard snapshot.fans.allSatisfy({ !$0.manual }) else { throw HardwareError("安全自检要求风扇先处于系统自动") }
             try hardware.restoreSystem()
             let targets = Dictionary(uniqueKeysWithValues: snapshot.fans.map { fan in
                 (fan.id, CommissioningCheck.targetRPM(for: fan))
@@ -193,42 +246,59 @@ final class Worker {
             deadline = min(command.deadline, now + 10)
             status.phase = .cooling
             status.message = "正在安全自检：短时升速后验证恢复系统自动"
+            try emit()
         case .select:
-            guard let mode = command.mode else { throw HardwareError("缺少预置模式") }
+            guard let mode = command.mode else { throw PreconditionRejected("缺少预置模式") }
             if mode == .system {
                 try restore()
-                status.enhancement = enhancement
                 if status.phase != .fault { status.message = "已确认系统自动控制" }
                 try emit(restored: true)
                 break
             }
-            guard status.commissioned, !hasState("fault"), status.phase != .fault else { throw HardwareError("请先完成安全自检") }
-            guard commissionUntil == nil else { throw HardwareError("安全自检尚未结束") }
-            guard hasState("armed") || status.snapshot?.fans.allSatisfy({ !$0.manual }) == true else { throw HardwareError("其他控制器已接管风扇，拒绝争用") }
-            if let conflict = try hardware.conflictingController() { throw HardwareError("请先退出 \(conflict)") }
-            if mode != status.selectedMode || (command.enhancement != nil && command.enhancement != enhancement) {
-                // A changed step must take effect now: release, then re-enter with
-                // the new base instead of holding the previous higher target.
-                if hasState("armed") { try restore() }
-                policy.reset()
+            guard status.commissioned, !hasState("fault"), status.phase != .fault else {
+                throw PreconditionRejected("请先完成安全自检")
+            }
+            guard commissionUntil == nil else { throw PreconditionRejected("安全自检尚未结束") }
+            guard hasState("armed") || status.snapshot?.fans.allSatisfy({ !$0.manual }) == true else {
+                throw PreconditionRejected("其他控制器已接管风扇，拒绝争用")
+            }
+            if let conflict = try currentConflict(now: now, force: true) {
+                throw PreconditionRejected("请先退出 \(conflict)")
+            }
+            let nextEnhancement = command.enhancement ?? 0
+            guard Enhancement.isValid(nextEnhancement) else { throw PreconditionRejected("增强档位无效") }
+            if mode != status.selectedMode || nextEnhancement != enhancement {
+                let wasArmed = hasState("armed")
+                if wasArmed {
+                    try restore(resetPolicy: false, clearEnhancement: false)
+                    // Observe spin-down for 5s so rotor inertia is not captured as a new system base.
+                    policy.resetForResampling(now: now, mode: mode)
+                } else {
+                    policy.reset()
+                }
                 if mode == .boost { boostUntil = now + 120 }
             }
-            if let requested = command.enhancement {
-                guard Enhancement.isValid(requested) else { throw HardwareError("增强档位无效") }
-                enhancement = requested
-            }
+            enhancement = nextEnhancement
             status.selectedMode = mode
             status.enhancement = enhancement
             deadline = min(command.deadline, now + 6)
+            try emit()
         case .renew:
             if let requested = command.enhancement {
-                guard Enhancement.isValid(requested) else { throw HardwareError("增强档位无效") }
+                guard Enhancement.isValid(requested) else { throw PreconditionRejected("增强档位无效") }
                 if requested != enhancement {
-                    if hasState("armed") { try restore() }
-                    policy.reset()
+                    if hasState("armed") {
+                        try restore(resetPolicy: false, preserveMode: true, clearEnhancement: false)
+                        policy.resetForResampling(now: now, mode: status.selectedMode)
+                    } else {
+                        policy.reset()
+                    }
                     enhancement = requested
+                    status.enhancement = enhancement
+                    try emit()
+                } else {
+                    status.enhancement = enhancement
                 }
-                status.enhancement = enhancement
             }
             deadline = min(command.deadline, now + 6)
         }
@@ -245,6 +315,7 @@ final class Worker {
         }
         let snapshot = try hardware.sample()
         status.snapshot = snapshot
+        let externalManual = !hasState("armed") && snapshot.fans.contains(where: \.manual)
         if hasState("armed") {
             for fan in snapshot.fans {
                 guard fan.manual, let expected = expectedTargets[fan.id], abs(fan.targetRPM - expected) <= 3 else { throw HardwareError("检测到风扇模式被外部改变；停止争用") }
@@ -254,10 +325,13 @@ final class Worker {
                 responseFailures = responding ? 0 : responseFailures + 1
                 if responseFailures >= 3 { throw HardwareError("风扇实测转速持续未响应目标，已停止接管") }
             }
-        } else if snapshot.fans.contains(where: \.manual) {
+        } else if externalManual {
             status.phase = .unavailable
             status.message = "其他控制器已接管风扇，请先恢复系统自动"
             status.selectedMode = .system
+        } else if status.phase == .unavailable, (try? currentConflict(now: now)) == nil {
+            status.phase = .system
+            status.message = "系统自动控制"
         }
         if commissionUntil != nil || status.selectedMode != .system {
             guard now < deadline else {
@@ -266,7 +340,16 @@ final class Worker {
                 try emit(restored: true)
                 return
             }
-            if let conflict = try hardware.conflictingController() { throw HardwareError("检测到 \(conflict)，已停止自定义控制") }
+            if let conflict = try currentConflict(now: now) {
+                // Yield cleanly without latching a persistent hardware fault so
+                // automatic recovery works once the other fan app is closed.
+                if hasState("armed") { try restore() }
+                status.selectedMode = .system
+                status.phase = .unavailable
+                status.message = "检测到 \(conflict)，已暂停自定义控制"
+                try emit(restored: true)
+                return
+            }
         }
         if commissionUntil != nil {
             let elapsed = now - (commissionStartedAt ?? now)
@@ -288,17 +371,29 @@ final class Worker {
             return
         }
         guard status.selectedMode != .system else {
-            if status.phase != .fault && status.phase != .unavailable { status.phase = .system }
+            if status.phase != .fault && !externalManual && cachedConflict == nil { status.phase = .system }
             try emit()
             return
         }
         if status.selectedMode == .boost && now >= boostUntil {
             try restore()
             status.message = "强力散热已到期，已交还系统"
+            status.snapshot = try hardware.sample()
             try emit(restored: true)
             return
         }
+        // Never cap or reduce a system automatic speed that already exceeds our 80% ceiling.
+        if !hasState("armed"), snapshot.fans.contains(where: { fan in
+            !fan.manual && max(fan.actualRPM, fan.targetRPM) > max(fan.minimumRPM, fan.maximumRPM * Enhancement.maximumManualFraction)
+        }) {
+            status.phase = .system
+            status.commandedRPM = nil
+            status.message = "系统自动散热转速已高于 80% 上限，保持系统全速散热"
+            try emit()
+            return
+        }
         let selected = status.selectedMode
+        var mutatedHardware = false
         let decision = policy.evaluate(snapshot: snapshot, mode: selected, enhancement: enhancement, now: now, sampleAge: 0)
         switch decision.action {
         case .targets:
@@ -309,10 +404,14 @@ final class Worker {
             try arm(targets: decision.targets)
             try hardware.setTargets(decision.targets, ownedTargets: expectedTargets)
             try commitTargets(decision.targets)
+            mutatedHardware = true
             status.phase = selected == .boost ? .boosting : .cooling
             status.message = decision.reason
         case .system:
-            if hasState("armed") { try restore(resetPolicy: false) }
+            if hasState("armed") {
+                try restore(resetPolicy: false, clearEnhancement: false)
+                mutatedHardware = true
+            }
             status.selectedMode = selected
             status.phase = .system
             status.message = decision.reason
@@ -326,7 +425,9 @@ final class Worker {
         if let commanded = decision.commandedRPM, decision.action == .targets { status.commandedRPM = commanded }
         if decision.action == .system { status.commandedRPM = nil }
         status.enhancement = enhancement
-        status.snapshot = try hardware.sample()
+        if mutatedHardware {
+            status.snapshot = try hardware.sample()
+        }
         if selected == .boost { status.boostRemaining = max(0, Int(boostUntil - now)) }
         try emit()
     }
@@ -342,8 +443,10 @@ final class Worker {
         try emit(restored: automaticConfirmed)
         var running = true
         while running {
+            let idle = commissionUntil == nil && status.selectedMode == .system && !hasState("armed")
+            let pollTimeoutMs: Int32 = commissionUntil != nil ? 120 : (idle ? 2000 : 250)
             var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN | POLLHUP), revents: 0)
-            let result = poll(&descriptor, 1, 150)
+            let result = poll(&descriptor, 1, pollTimeoutMs)
             guard result >= 0 || errno == EINTR else { throw HardwareError("监督通道读取失败") }
             if result > 0 {
                 var bytes = [UInt8](repeating: 0, count: 4096)
@@ -362,13 +465,24 @@ final class Worker {
                     break
                 }
                 for line in try input.append(Data(bytes.prefix(count))) {
-                    do { running = try accept(JSONDecoder().decode(WorkerCommand.self, from: line)) }
-                    catch { try fail(error) }
+                    do {
+                        let cmd = try JSONDecoder().decode(WorkerCommand.self, from: line)
+                        running = try accept(cmd)
+                        if (cmd.operation == .sample || (cmd.operation == .select && cmd.mode != .system)) && running {
+                            try tick()
+                        }
+                    } catch let rejected as PreconditionRejected {
+                        status.message = rejected.message
+                        try emit()
+                    } catch {
+                        try fail(error)
+                    }
                     if !running { break }
                 }
             }
+            let active = commissionUntil != nil || status.selectedMode != .system || hasState("armed")
             let tickInterval = commissionUntil != nil ? 0.25 : 1.0
-            if running && ContinuousClock.now - lastTick >= tickInterval {
+            if running && active && ContinuousClock.now - lastTick >= tickInterval {
                 do { try tick() }
                 catch { try fail(error) }
             }

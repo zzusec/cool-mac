@@ -198,3 +198,11 @@ private func evaluate(_ gate: inout ControlSessionGate, status: ServiceStatus = 
     #expect(resumed == .running)
     #expect(gate.hasStarted)
 }
+
+@Test func deadlineProbeDoesNotLatchStoppedStateDuringEarlyDaemonStartup() {
+    let gate = ControlSessionGate(now: 100)
+    #expect(!gate.hasDeadlineExpired(now: 100))
+    #expect(!gate.hasDeadlineExpired(now: 119.999))
+    #expect(gate.hasDeadlineExpired(now: 120))
+    #expect(!gate.isStopped)
+}

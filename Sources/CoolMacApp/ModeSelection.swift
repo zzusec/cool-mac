@@ -13,7 +13,9 @@ enum ModeSelection {
     ) async throws -> ServiceStatus {
         var status = initial
         for attempt in 0..<15 {
-            if !status.available || status.phase == .fault || status.phase == .unavailable { throw HardwareError(status.message) }
+            if !status.available || status.phase == .unavailable || (mode != .system && status.phase == .fault) {
+                throw HardwareError(status.message)
+            }
             if status.selectedMode == mode && status.phase != .restoring && status.phase != .monitoring {
                 if mode != .system { return status }
                 if systemRestored(status, sampledAfter: sampledAfter) { return status }
