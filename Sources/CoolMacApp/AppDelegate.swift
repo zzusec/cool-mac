@@ -50,12 +50,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let updateItem = NSMenuItem()
     private let automaticUpdateItem = NSMenuItem()
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        // Stay silently anchored in the menu bar like native macOS utilities;
-        // never interrupt login or wake with unrequested modal dialogs.
+    static func configureStatusItemVisibility(
+        _ item: NSStatusItem,
+        autosaveName: String = "CoolMacStatusItem",
+        defaults: UserDefaults = .standard
+    ) {
+        // Assign autosaveName BEFORE forcing isVisible = true. AppKit restores
+        // any persisted `NSStatusItem VisibleCC <name> = 0` when autosaveName
+        // is set, which would otherwise silently hide the menu bar icon.
+        item.autosaveName = autosaveName
+        defaults.removeObject(forKey: "NSStatusItem VisibleCC Item-0")
+        defaults.set(true, forKey: "NSStatusItem VisibleCC \(autosaveName)")
         item.isVisible = true
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
         // Capture before Installer can replace the bundle on disk.
         runningCDHash = bundleCDHash
+        if !UserDefaults.standard.bool(forKey: "loginItemInitialized") {
+            UserDefaults.standard.set(true, forKey: "loginItemInitialized")
+            if SMAppService.mainApp.status == .notRegistered {
+                try? SMAppService.mainApp.register()
+            }
+        }
         enhancement = UserDefaults.standard.object(forKey: "enhancement") as? Int ?? 0
         expectedMode = preferredMode
         if !Enhancement.isValid(enhancement) { enhancement = 0 }
@@ -79,7 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateWindow.onClose = { [weak self] in self?.updateCoordinator.presentsWindow = false }
         updateWindow.onInstall = { [weak self] manifest in self?.installUpdate(manifest) }
         updateCoordinator.onVerifiedUpdate = { [weak self] manifest, automatic in self?.installUpdate(manifest, automatic: automatic) }
-        item.autosaveName = "CoolMacStatusItem"
+        Self.configureStatusItemVisibility(item)
         item.button?.image = NSImage(systemSymbolName: "fanblades", accessibilityDescription: "清凉风扇")
         item.button?.imagePosition = .imageLeading
         item.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
@@ -117,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !item.isVisible { item.isVisible = true }
         item.button?.performClick(nil)
         return true
     }
@@ -179,6 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh() {
+        if !quitting && !item.isVisible { item.isVisible = true }
         let snapshot = status.snapshot
         let fresh = snapshot.map { abs(Date().timeIntervalSince1970 - $0.sampledAt) <= 5 } ?? false
         let hottest = fresh ? snapshot?.hottest : nil

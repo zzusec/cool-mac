@@ -1,7 +1,23 @@
+import AppKit
 import Foundation
 import Testing
 import CoolMacCore
 @testable import CoolMacApp
+
+@MainActor
+@Test func statusItemVisibilityOverridesPersistedHiddenAutosavePreference() {
+    let name = "CoolMacTestItem-\(UUID().uuidString)"
+    let key = "NSStatusItem VisibleCC \(name)"
+    UserDefaults.standard.set(false, forKey: key)
+    defer {
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    defer { NSStatusBar.system.removeStatusItem(item) }
+    AppDelegate.configureStatusItemVisibility(item, autosaveName: name)
+    #expect(item.isVisible)
+    #expect(UserDefaults.standard.bool(forKey: key))
+}
 
 @Test func installedBackgroundOutageDoesNotOfferReinstallation() {
     #expect(!AppInstallation.shouldOfferInstaller(backgroundAvailable: false, fileExists: { _ in true }))

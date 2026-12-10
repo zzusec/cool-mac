@@ -3,9 +3,9 @@ import Foundation
 
 public enum Product {
     public static let name = "清凉风扇"
-    public static let version = "1.1.29"
+    public static let version = "1.1.30"
     /// Monotonic build number for update comparison. Never reused or decreased.
-    public static let build = 37
+    public static let build = 38
     /// Monotonic hardware commissioning schema. Bump only when SMC write or
     /// restore semantics change, so routine app updates do not re-spin fans.
     public static let commissionSchema = 1
